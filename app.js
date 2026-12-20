@@ -1,5 +1,6 @@
 const STORAGE_ID_KEY = "pulsedrop_web_tg_id";
 const STORAGE_TOKEN_KEY = "pulsedrop_session_token";
+const STORAGE_FP_KEY = "pulsedrop_device_fp";
 const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 const initData = tg && tg.initData ? tg.initData : "";
 const tgUser = tg && tg.initDataUnsafe ? tg.initDataUnsafe.user : null;
@@ -11,10 +12,28 @@ const PAGE_TITLES = {
   gifts: "Подарки и теги",
   global: "Глобал-чат",
   cli: "Командная строка PulseDrop",
+  admin: "Админ-панель и Gate",
 };
+
+function getDeviceFingerprint() {
+  let fp = localStorage.getItem(STORAGE_FP_KEY);
+  if (!fp) {
+    const raw = [
+      navigator.userAgent || "",
+      navigator.platform || "",
+      `${screen.width}x${screen.height}`,
+      Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+    ].join("|");
+    fp = btoa(unescape(encodeURIComponent(raw))).slice(0, 48);
+    localStorage.setItem(STORAGE_FP_KEY, fp);
+  }
+  return fp;
+}
+const deviceFp = getDeviceFingerprint();
 
 const sidebar = document.getElementById("sidebar");
 const backdrop = document.getElementById("drawer-backdrop");
+const navAdmin = document.getElementById("nav-admin");
 const modeBadge = document.getElementById("mode-badge");
 const botBadge = document.getElementById("bot-badge");
 const userChip = document.getElementById("user-chip");
@@ -34,10 +53,12 @@ const tmaPill = document.getElementById("tma-pill");
 const webLoginCard = document.getElementById("web-login-card");
 const webIdInput = document.getElementById("web-tg-id");
 const codeInput = document.getElementById("bot-login-code");
+const adminLog = document.getElementById("admin-log");
 
 let selectedGift = null;
 let lastGifts = [];
 let profile = null;
+let isAdmin = false;
 let authMode = isTma ? "tma" : "guest";
 
 function setDrawer(open) {
@@ -49,10 +70,12 @@ backdrop.addEventListener("click", () => setDrawer(false));
 
 function switchTab(tab) {
   if (!PAGE_TITLES[tab]) return false;
+  if (tab === "admin" && !isAdmin) return false;
   document.querySelectorAll(".nav-item").forEach((x) => x.classList.toggle("active", x.dataset.tab === tab));
   document.querySelectorAll(".tab-view").forEach((x) => x.classList.toggle("active", x.id === `tab-${tab}`));
   pageTitle.textContent = PAGE_TITLES[tab];
   setDrawer(false);
+  if (tab === "admin") loadAdminGate();
   return true;
 }
 
@@ -62,7 +85,7 @@ function getViewerId() {
   return localStorage.getItem(STORAGE_ID_KEY) || "";
 }
 function headers(json = true) {
-  const h = {};
+  const h = { "X-Device-FP": deviceFp };
   if (json) h["Content-Type"] = "application/json";
   if (initData) h["X-Telegram-Init-Data"] = initData;
   const tok = getSessionToken();
@@ -73,6 +96,10 @@ function logCli(line) {
   cliOut.textContent += `${line}\n`;
   cliOut.scrollTop = cliOut.scrollHeight;
   dockLast.textContent = line;
+}
+function logAdmin(line) {
+  adminLog.textContent += `${line}\n`;
+  adminLog.scrollTop = adminLog.scrollHeight;
 }
 function fmtUptime(sec) {
   const s = Number(sec || 0);
@@ -86,7 +113,6 @@ function fmtUptime(sec) {
 document.getElementById("btn-theme").addEventListener("click", () => {
   document.body.classList.toggle("theme-terminal");
 });
-
 document.querySelectorAll(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
@@ -106,7 +132,7 @@ async function connectByCode(code) {
   if (!clean) return false;
   const res = await fetch("/api/auth/code", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", "X-Device-FP": deviceFp },
     body: JSON.stringify({ code: clean }),
   });
   const data = await res.json().catch(() => ({}));
@@ -127,6 +153,8 @@ function logoutSession() {
   localStorage.removeItem(STORAGE_TOKEN_KEY);
   localStorage.removeItem(STORAGE_ID_KEY);
   profile = null;
+  isAdmin = false;
+  navAdmin.classList.add("hidden");
   authMode = isTma ? "tma" : "guest";
   renderProfile();
   document.getElementById("cab-sub").textContent = "Сессия отключена.";
@@ -150,13 +178,11 @@ document.getElementById("id-login-form").addEventListener("submit", async (e) =>
   e.preventDefault();
   await connectById(webIdInput.value);
 });
-
 document.getElementById("code-login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const ok = await connectByCode(codeInput.value);
   if (ok) codeInput.value = "";
 });
-
 document.getElementById("btn-logout").addEventListener("click", logoutSession);
 
 function renderProfile() {
@@ -165,9 +191,10 @@ function renderProfile() {
   tmaPill.textContent = isTma ? "TMA HMAC OK" : "TMA для действий";
   tmaPill.classList.toggle("warn", !isTma);
   cliModeHint.textContent = isTma
-    ? "Mini App: доступны все команды и модерация"
+    ? (isAdmin ? "Mini App + ADMIN gate" : "Mini App: доступны команды")
     : "Web/Code: connect, code, tab, theme, status, logout";
   webLoginCard.classList.toggle("hidden", isTma);
+  navAdmin.classList.toggle("hidden", !isAdmin);
 
   const uid = profile?.tg_id || getViewerId() || "";
   userChip.textContent = tgUser?.username ? `@${tgUser.username}` : (uid ? `ID:${uid}` : "Гость");
@@ -203,8 +230,68 @@ async function loadProfile() {
   const q = !isTma && !tok && vid ? `?tg_id=${encodeURIComponent(vid)}` : "";
   const res = await fetch(`/api/profile${q}`, { headers: headers(false) });
   const data = await res.json().catch(() => ({}));
-  if (data.ok) { profile = data.profile; authMode = data.auth_mode || authMode; renderProfile(); }
+  if (data.ok) {
+    profile = data.profile;
+    authMode = data.auth_mode || authMode;
+    isAdmin = Boolean(data.is_admin);
+    renderProfile();
+    if (isAdmin) loadAdminGate();
+  }
 }
+
+async function loadAdminGate() {
+  if (!isTma) return;
+  const res = await fetch("/api/admin/gate", { headers: headers(false) });
+  const data = await res.json().catch(() => ({}));
+  const g = data.gate || {};
+  document.getElementById("gate-tg").textContent = g.tg_ok ? `OK (${data.tg_id})` : "NO";
+  document.getElementById("gate-ip").textContent = `${g.ip_ok ? "OK" : "WARN"} · ${g.ip || "?"}`;
+  document.getElementById("gate-fp").textContent = g.fp_ok ? `OK (${g.fp})` : "SKIPPED";
+  document.getElementById("gate-verdict").textContent = data.ok ? "ALLOWED" : (g.reason || "DENIED");
+}
+
+document.getElementById("btn-gate-check").addEventListener("click", loadAdminGate);
+
+document.querySelectorAll(".mod-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const target = Number(document.getElementById("mod-target-id").value.trim());
+    const minutes = Number(document.getElementById("mod-minutes").value.trim() || 15);
+    if (!target) return;
+    const res = await fetch("/api/mod/action", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ action: btn.dataset.action, target_tg_id: target, minutes }),
+    });
+    const data = await res.json().catch(() => ({}));
+    logAdmin(JSON.stringify(data));
+  });
+});
+
+document.getElementById("btn-admin-grant").addEventListener("click", async () => {
+  const target = Number(document.getElementById("grant-target-id").value.trim() || 0);
+  const giftKey = document.getElementById("grant-gift-key").value;
+  const res = await fetch("/api/admin/grant", {
+    method: "POST",
+    headers: headers(),
+    body: JSON.stringify({ target_tg_id: target || undefined, gift_key: giftKey }),
+  });
+  const data = await res.json().catch(() => ({}));
+  logAdmin(JSON.stringify(data));
+  await Promise.all([loadGifts(), loadStats(), loadSummary()]);
+});
+
+document.getElementById("btn-admin-tag").addEventListener("click", async () => {
+  const target = Number(document.getElementById("grant-target-id").value.trim() || 0);
+  const tag = document.getElementById("grant-tag-val").value.trim();
+  if (!tag) return;
+  const res = await fetch("/api/admin/tag", {
+    method: "POST",
+    headers: headers(),
+    body: JSON.stringify({ target_tg_id: target || undefined, tag }),
+  });
+  const data = await res.json().catch(() => ({}));
+  logAdmin(JSON.stringify(data));
+});
 
 async function loadSummary() {
   const vid = getViewerId();
@@ -244,7 +331,6 @@ async function loadSummary() {
 document.getElementById("btn-cab-refresh").addEventListener("click", async () => {
   await Promise.all([loadSummary(), loadProfile(), loadStats()]);
 });
-
 document.getElementById("btn-save-consents").addEventListener("click", async () => {
   const res = await fetch("/api/consents", {
     method: "POST",
@@ -350,36 +436,24 @@ async function runCommand(cmd) {
 
   if (head === "clear") { cliOut.textContent = ""; dockLast.textContent = "Консоль очищена."; return; }
   if (head === "help") {
-    logCli("Локальные: connect <id> | code <CODE> | tab <cabinet|gifts|global|cli> | theme | status | logout | clear");
-    logCli("TMA/Сервер: participate | me | gifts | tag <TEG> | grant <gift_key> | taggrant <id> <TEG> | mute <id> <min> | ban <id> | kick <id> | warn <id> | say <text>");
+    logCli("Локальные: connect <id> | code <CODE> | tab <cabinet|gifts|global|cli|admin> | theme | status | logout | clear");
+    logCli("TMA: participate | me | gifts | tag <TEG> | grant <gift_key> | taggrant <id> <TEG> | mute <id> <min> | ban <id> | kick <id> | warn <id> | say <text>");
     return;
   }
-  if (head === "theme") {
-    document.body.classList.toggle("theme-terminal");
-    logCli(`[OK] Тема: ${document.body.classList.contains("theme-terminal") ? "terminal" : "slate"}`);
-    return;
-  }
+  if (head === "theme") { document.body.classList.toggle("theme-terminal"); return; }
   if (head === "tab" && parts[1]) {
     const ok = switchTab(parts[1].toLowerCase());
-    logCli(ok ? `[OK] Раздел: ${parts[1]}` : "[ERR] Разделы: cabinet, gifts, global, cli");
+    logCli(ok ? `[OK] Раздел: ${parts[1]}` : "[ERR] Раздел недоступен");
     return;
   }
   if (head === "status") {
     await loadStats();
-    logCli(`[STATUS] mode=${authMode} tma=${isTma} id=${getViewerId() || "none"} bot=${botBadge.textContent}`);
+    logCli(`[STATUS] mode=${authMode} tma=${isTma} admin=${isAdmin} id=${getViewerId() || "none"}`);
     return;
   }
-  if (head === "connect" && parts[1]) {
-    const ok = await connectById(parts[1]);
-    logCli(ok ? `[OK] Подключён ID ${parts[1]}` : "[ERR] Нужен числовой Telegram ID");
-    return;
-  }
-  if (head === "code" && parts[1]) {
-    await connectByCode(parts[1]);
-    return;
-  }
+  if (head === "connect" && parts[1]) { await connectById(parts[1]); return; }
+  if (head === "code" && parts[1]) { await connectByCode(parts[1]); return; }
   if (head === "logout") { logoutSession(); return; }
-
   if (!isTma) { logCli("[ERR] Серверные команды доступны только в Telegram Mini App."); return; }
 
   if (head === "participate") {
@@ -451,7 +525,7 @@ function escapeHtml(s) {
 }
 
 webIdInput.value = localStorage.getItem(STORAGE_ID_KEY) || "";
-logCli("PulseDrop v6.3 CLI ready. Type: help");
+logCli("PulseDrop v6.4 CLI ready. Type: help");
 renderProfile();
 loadStats();
 loadProfile();
