@@ -14,6 +14,13 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 SESSION_SECRET = os.getenv("SESSION_SECRET", "").strip() or hashlib.sha256((BOT_TOKEN or "pulsedrop-dev").encode()).hexdigest()
 
+ADMIN_ALLOWED_IPS = {
+    x.strip()
+    for x in os.getenv("ADMIN_ALLOWED_IPS", "").split(",")
+    if x.strip()
+}
+ADMIN_IP_STRICT = os.getenv("ADMIN_IP_STRICT", "false").lower() in {"1", "true", "yes"}
+
 CATALOG = {
     "gift_crown": {
         "name": "Корона Pulse",
@@ -57,7 +64,6 @@ def verify_session(token: str) -> int:
 
 
 def auth_from_request(request: web.Request) -> tuple[int, str, bool, str]:
-    """Returns (tg_id, username, verified_tma, auth_mode)."""
     init_data = request.headers.get("X-Telegram-Init-Data", "").strip()
     verified = db.verify_init_data(init_data)
     if verified:
@@ -79,6 +85,60 @@ def viewer_id_from_request(request: web.Request, fallback_id: int = 0) -> tuple[
     if fallback_id > 0:
         return fallback_id, False, "id_view"
     return 0, False, "guest"
+
+
+def client_ip(request: web.Request) -> str:
+    xff = request.headers.get("X-Forwarded-For", "").strip()
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.remote or ""
+
+
+def check_admin_gate(request: web.Request) -> tuple[bool, int, dict, int]:
+    actor_id, username, verified, mode = auth_from_request(request)
+    ip = client_ip(request)
+    fp_raw = request.headers.get("X-Device-FP", "").strip()
+    fp_hash = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:16] if fp_raw else ""
+
+    if not verified or not db.is_admin(actor_id):
+        return False, actor_id, {
+            "ok": False,
+            "reason": "not_admin_tma",
+            "tg_ok": False,
+            "ip": ip,
+            "ip_ok": False,
+            "fp_ok": bool(fp_hash),
+            "fp": fp_hash or "missing",
+            "mode": mode,
+            "username": username,
+        }, 403
+
+    ip_ok = True if not ADMIN_ALLOWED_IPS else (ip in ADMIN_ALLOWED_IPS)
+    if not ip_ok and ADMIN_IP_STRICT:
+        return False, actor_id, {
+            "ok": False,
+            "reason": "ip_blocked",
+            "tg_ok": True,
+            "ip": ip,
+            "ip_ok": False,
+            "fp_ok": bool(fp_hash),
+            "fp": fp_hash or "missing",
+            "mode": mode,
+            "username": username,
+        }, 403
+
+    # Логика: 1 (TG ID/HMAC) + 2 (IP) прошли -> 3 (FP) необязателен, пускаем
+    return True, actor_id, {
+        "ok": True,
+        "tg_ok": True,
+        "ip": ip,
+        "ip_ok": ip_ok,
+        "ip_strict": ADMIN_IP_STRICT,
+        "fp_ok": bool(fp_hash),
+        "fp": fp_hash or "skipped",
+        "mode": mode,
+        "username": username,
+    }, 200
 
 
 async def fetch_official_gifts(session) -> list[dict]:
@@ -143,6 +203,11 @@ async def handle_stats(request: web.Request) -> web.Response:
     stats["uptime_sec"] = int(time.time() - _START_TIME)
     stats["bot_online"] = bool(request.app.get("bot_tasks"))
     return web.json_response({"ok": True, "stats": stats})
+
+
+async def handle_admin_gate(request: web.Request) -> web.Response:
+    ok, actor_id, info, status = check_admin_gate(request)
+    return web.json_response({"ok": ok, "tg_id": actor_id, "gate": info}, status=200 if status == 403 else status)
 
 
 async def handle_me_summary(request: web.Request) -> web.Response:
@@ -256,12 +321,10 @@ async def handle_tag_equip(request: web.Request) -> web.Response:
 
 
 async def handle_admin_grant(request: web.Request) -> web.Response:
+    ok_gate, actor_id, gate_info, status = check_admin_gate(request)
+    if not ok_gate:
+        return web.json_response({"ok": False, "error": "Доступ в админку отклонён", "gate": gate_info}, status=status)
     data = await request.json()
-    actor_id, _, verified, _ = auth_from_request(request)
-    if not verified:
-        return web.json_response({"ok": False, "error": "Админка доступна только через проверенный Telegram Mini App"}, status=403)
-    if not db.is_admin(actor_id):
-        return web.json_response({"ok": False, "error": "Нет прав админа"}, status=403)
     target_id = int(data.get("target_tg_id") or actor_id)
     gift_key = str(data.get("gift_key") or "").strip()
     if gift_key not in CATALOG:
@@ -275,33 +338,29 @@ async def handle_admin_grant(request: web.Request) -> web.Response:
         )
         await conn.execute(
             "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, 'grant_gift', $3, $4)",
-            actor_id, target_id, f"{gift_key}:{gift_id}", now,
+            actor_id, target_id, f"{gift_key}:{gift_id} ip={gate_info['ip']} fp={gate_info['fp']}", now,
         )
-    return web.json_response({"ok": True, "gift_id": gift_id})
+    return web.json_response({"ok": True, "gift_id": gift_id, "gate": gate_info})
 
 
 async def handle_admin_tag_grant(request: web.Request) -> web.Response:
+    ok_gate, actor_id, gate_info, status = check_admin_gate(request)
+    if not ok_gate:
+        return web.json_response({"ok": False, "error": "Доступ в админку отклонён", "gate": gate_info}, status=status)
     data = await request.json()
-    actor_id, _, verified, _ = auth_from_request(request)
-    if not verified:
-        return web.json_response({"ok": False, "error": "Только через Mini App"}, status=403)
-    if not db.is_admin(actor_id):
-        return web.json_response({"ok": False, "error": "Нет прав админа"}, status=403)
     target_id = int(data.get("target_tg_id") or actor_id)
     tag = str(data.get("tag") or "").strip()
     if not tag:
         return web.json_response({"ok": False, "error": "Укажи тег"}, status=400)
     res = await db.grant_tag(request.app["pool"], actor_id, target_id, tag, equip=bool(data.get("equip", True)))
-    return web.json_response({"ok": True, **res})
+    return web.json_response({"ok": True, **res, "gate": gate_info})
 
 
 async def handle_mod_action(request: web.Request) -> web.Response:
+    ok_gate, actor_id, gate_info, status = check_admin_gate(request)
+    if not ok_gate:
+        return web.json_response({"ok": False, "error": "Модерация отклонена", "gate": gate_info}, status=status)
     data = await request.json()
-    actor_id, _, verified, _ = auth_from_request(request)
-    if not verified:
-        return web.json_response({"ok": False, "error": "Модерация только через Mini App"}, status=403)
-    if not db.is_admin(actor_id):
-        return web.json_response({"ok": False, "error": "Нет прав модератора"}, status=403)
     action = str(data.get("action") or "").strip().lower()
     target_id = int(data.get("target_tg_id") or 0)
     minutes = int(data.get("minutes") or 15)
@@ -337,9 +396,9 @@ async def handle_mod_action(request: web.Request) -> web.Response:
             return web.json_response({"ok": False, "error": "Неизвестное действие"}, status=400)
         await conn.execute(
             "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, $3, $4, $5)",
-            actor_id, target_id, action, f"min={minutes} {sync_status} {reason}", now,
+            actor_id, target_id, action, f"min={minutes} {sync_status} ip={gate_info['ip']} fp={gate_info['fp']} {reason}", now,
         )
-    return web.json_response({"ok": True, "action": action, "target_tg_id": target_id, "sync": sync_status})
+    return web.json_response({"ok": True, "action": action, "target_tg_id": target_id, "sync": sync_status, "gate": gate_info})
 
 
 async def handle_trade_create(request: web.Request) -> web.Response:
@@ -488,6 +547,7 @@ def create_app() -> web.Application:
     app.router.add_get("/", handle_index)
     app.router.add_get("/healthz", handle_health)
     app.router.add_get("/api/stats", handle_stats)
+    app.router.add_get("/api/admin/gate", handle_admin_gate)
     app.router.add_post("/api/auth/code", handle_auth_code)
     app.router.add_get("/api/me/summary", handle_me_summary)
     app.router.add_post("/api/consents", handle_consents)
