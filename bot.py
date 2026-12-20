@@ -1,42 +1,53 @@
 import asyncio
 import os
 import time
+import uuid
 import aiohttp
 import db
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-WEBAPP_URL = os.getenv("WEBAPP_URL", "").strip()
-MOD_CHAT_ID = int(os.getenv("MOD_CHAT_ID", "0") or "0")
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
-
-CATALOG_NAMES = {
-    "gift_crown": "Корона Pulse",
-    "gift_rocket": "Ракета Дропа",
-    "gift_gem": "Кристалл",
-}
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://veb-command.onrender.com").strip()
+MOD_CHAT_ID = int(os.getenv("MOD_CHAT_ID", "0") or "0")
 
 
-async def tg_post(session: aiohttp.ClientSession, method: str, payload: dict) -> dict:
-    async with session.post(f"{API_BASE}/{method}", json=payload, timeout=15) as resp:
-        return await resp.json(content_type=None)
+async def tg_call(http: aiohttp.ClientSession, method: str, payload: dict) -> dict:
+    if not BOT_TOKEN:
+        return {"ok": False, "description": "BOT_TOKEN missing"}
+    try:
+        async with http.post(f"{API_BASE}/{method}", json=payload, timeout=15) as resp:
+            return await resp.json(content_type=None)
+    except Exception as exc:
+        return {"ok": False, "description": str(exc)}
 
 
-async def apply_chat_moderation(session: aiohttp.ClientSession, action: str, target_id: int, minutes: int = 15) -> str:
-    if not MOD_CHAT_ID or target_id <= 0:
-        return "dry-run"
+async def send_message(http: aiohttp.ClientSession, chat_id: int, text: str, reply_markup: dict | None = None) -> dict:
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return await tg_call(http, "sendMessage", payload)
+
+
+async def answer_callback(http: aiohttp.ClientSession, callback_id: str, text: str = "", show_alert: bool = False) -> None:
+    await tg_call(http, "answerCallbackQuery", {"callback_query_id": callback_id, "text": text[:200], "show_alert": show_alert})
+
+
+async def apply_chat_moderation(http: aiohttp.ClientSession, action: str, target_tg_id: int, minutes: int = 15) -> str:
+    if not MOD_CHAT_ID or not BOT_TOKEN:
+        return "no_mod_chat"
     now = int(time.time())
     if action == "mute":
-        res = await tg_post(session, "restrictChatMember", {
+        res = await tg_call(http, "restrictChatMember", {
             "chat_id": MOD_CHAT_ID,
-            "user_id": target_id,
+            "user_id": target_tg_id,
             "permissions": {"can_send_messages": False},
             "until_date": now + max(1, minutes) * 60,
         })
-        return "tg-ok" if res.get("ok") else f"tg-err:{res.get('description')}"
+        return "muted" if res.get("ok") else f"err:{res.get('description')}"
     if action == "unmute":
-        res = await tg_post(session, "restrictChatMember", {
+        res = await tg_call(http, "restrictChatMember", {
             "chat_id": MOD_CHAT_ID,
-            "user_id": target_id,
+            "user_id": target_tg_id,
             "permissions": {
                 "can_send_messages": True,
                 "can_send_audios": True,
@@ -44,141 +55,171 @@ async def apply_chat_moderation(session: aiohttp.ClientSession, action: str, tar
                 "can_send_photos": True,
                 "can_send_videos": True,
                 "can_send_other_messages": True,
+                "can_add_web_page_previews": True,
             },
         })
-        return "tg-ok" if res.get("ok") else f"tg-err:{res.get('description')}"
-    if action == "ban":
-        res = await tg_post(session, "banChatMember", {"chat_id": MOD_CHAT_ID, "user_id": target_id})
-        return "tg-ok" if res.get("ok") else f"tg-err:{res.get('description')}"
-    if action == "unban":
-        res = await tg_post(session, "unbanChatMember", {"chat_id": MOD_CHAT_ID, "user_id": target_id, "only_if_banned": True})
-        return "tg-ok" if res.get("ok") else f"tg-err:{res.get('description')}"
+        return "unmuted" if res.get("ok") else f"err:{res.get('description')}"
     if action == "kick":
-        res = await tg_post(session, "banChatMember", {"chat_id": MOD_CHAT_ID, "user_id": target_id})
-        await tg_post(session, "unbanChatMember", {"chat_id": MOD_CHAT_ID, "user_id": target_id, "only_if_banned": True})
-        return "tg-ok" if res.get("ok") else f"tg-err:{res.get('description')}"
+        res = await tg_call(http, "banChatMember", {"chat_id": MOD_CHAT_ID, "user_id": target_tg_id, "until_date": now + 45})
+        return "kicked" if res.get("ok") else f"err:{res.get('description')}"
+    if action == "ban":
+        res = await tg_call(http, "banChatMember", {"chat_id": MOD_CHAT_ID, "user_id": target_tg_id})
+        return "banned" if res.get("ok") else f"err:{res.get('description')}"
+    if action == "unban":
+        res = await tg_call(http, "unbanChatMember", {"chat_id": MOD_CHAT_ID, "user_id": target_tg_id, "only_if_banned": True})
+        return "unbanned" if res.get("ok") else f"err:{res.get('description')}"
     return "noop"
 
 
-async def dispatch_trades_loop(pool, session: aiohttp.ClientSession) -> None:
-    while True:
-        try:
-            async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT * FROM trades WHERE status = 'pending' AND tg_message_sent = FALSE ORDER BY created_at ASC"
+def main_keyboard() -> dict:
+    return {
+        "keyboard": [
+            [{"text": "⚡ Участвовать"}, {"text": "📊 Кабинет 30д"}],
+            [{"text": "🎁 Инвентарь"}, {"text": "🔑 Код /login"}],
+        ],
+        "resize_keyboard": True,
+    }
+
+
+def webapp_markup() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "Открыть PulseDrop Mini App", "web_app": {"url": WEBAPP_URL}}],
+        ]
+    }
+
+
+async def handle_command(pool, http: aiohttp.ClientSession, chat_id: int, user: dict, text: str) -> None:
+    uid = int(user.get("id") or 0)
+    username = str(user.get("username") or "")
+    await db.ensure_user(pool, uid, username=username)
+
+    parts = text.strip().split()
+    cmd = parts[0].lower().split("@")[0]
+
+    if cmd in {"/start", "/menu"}:
+        await send_message(
+            http,
+            chat_id,
+            "<b>PulseDrop Bot</b>\n"
+            "90% действий работает прямо здесь:\n"
+            "• /participate — получить XP и теги\n"
+            "• /me — статистика за 30 дней\n"
+            "• /login — одноразовый код для веба\n"
+            "• /inventory — подарки\n"
+            "• /send &lt;tg_id&gt; &lt;gift_id&gt; — трейд\n"
+            "• /tag &lt;TEG&gt; — надеть тег\n"
+            "• /say &lt;текст&gt; — в глобал-чат",
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "Открыть Mini App", "web_app": {"url": WEBAPP_URL}}],
+                    [{"text": "⚡ Участвовать", "callback_data": "act:participate"}, {"text": "🔑 Код входа", "callback_data": "act:login"}],
+                ]
+            },
+        )
+        return
+
+    if cmd == "/participate" or text == "⚡ Участвовать":
+        info = await db.award_participation(pool, uid, xp_gain=25, reason="bot_participate")
+        unlocked = f"\nОткрыты теги: <b>{', '.join(info['unlocked'])}</b>" if info["unlocked"] else ""
+        await send_message(http, chat_id, f"+25 XP! Всего: <b>{info['xp']}</b>{unlocked}", reply_markup=main_keyboard())
+        return
+
+    if cmd == "/login" or text == "🔑 Код /login":
+        code = await db.create_login_code(pool, uid, ttl_sec=600)
+        await send_message(http, chat_id, f"Код входа (10 мин): <code>{code}</code>\nВставь его на сайте в «Войти по коду».")
+        return
+
+    if cmd == "/me" or text == "📊 Кабинет 30д":
+        s = await db.get_user_summary(pool, uid, days=30)
+        m = s["metrics_30d"]
+        msgs = "OFF" if m["messages"] is None else m["messages"]
+        await send_message(
+            http,
+            chat_id,
+            f"<b>Кабинет ID {uid} (30д)</b>\n"
+            f"XP: <b>{s['xp']}</b> · Тег: <b>{s['active_tag'] or '—'}</b>\n"
+            f"Сообщений: <b>{msgs}</b> · Сделок: <b>{m['trades_completed']}</b>\n"
+            f"Подарков: <b>{m['gifts_total']}</b> (lock: {m['gifts_locked']}) · Варны: <b>{s['warns']}</b>",
+            reply_markup=webapp_markup(),
+        )
+        return
+
+    if cmd == "/tag" and len(parts) >= 2:
+        ok, msg = await db.equip_tag(pool, uid, parts[1])
+        await send_message(http, chat_id, msg)
+        return
+
+    if cmd == "/inventory" or text == "🎁 Инвентарь":
+        async with pool.acquire() as conn:
+            rows = await conn.fetch("SELECT id, gift_key, locked FROM gifts WHERE owner_tg_id = $1 ORDER BY created_at DESC LIMIT 20", uid)
+        if not rows:
+            await send_message(http, chat_id, "Инвентарь пуст.")
+            return
+        lines = [f"• <code>{r['id']}</code> — {r['gift_key']} {'[lock]' if r['locked'] else ''}" for r in rows]
+        await send_message(http, chat_id, "<b>Твои подарки:</b>\n" + "\n".join(lines))
+        return
+
+    if cmd == "/send" and len(parts) >= 3 and parts[1].isdigit():
+        to_id = int(parts[1])
+        gift_id = parts[2].strip()
+        if to_id == uid:
+            await send_message(http, chat_id, "Нельзя отправить подарок самому себе.")
+            return
+        now = int(time.time())
+        trade_id = f"tr_{uuid.uuid4().hex[:10]}"
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                gift = await conn.fetchrow("SELECT * FROM gifts WHERE id = $1 FOR UPDATE", gift_id)
+                if not gift or gift["owner_tg_id"] != uid or gift["locked"]:
+                    await send_message(http, chat_id, "Подарок недоступен или уже в сделке.")
+                    return
+                await conn.execute("UPDATE gifts SET locked = TRUE WHERE id = $1", gift_id)
+                await conn.execute(
+                    """
+                    INSERT INTO trades (id, gift_id, gift_key, from_tg_id, to_tg_id, status, tg_message_sent, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, 'pending', FALSE, $6, $6)
+                    """,
+                    trade_id, gift_id, gift["gift_key"], uid, to_id, now,
                 )
-            for tr in rows:
-                recipient = await db.ensure_user(pool, tr["to_tg_id"])
-                if not recipient["consent_notify"]:
-                    async with pool.acquire() as conn:
-                        await conn.execute(
-                            "UPDATE trades SET tg_message_sent = TRUE, updated_at = $2 WHERE id = $1",
-                            tr["id"], int(time.time()),
-                        )
-                    continue
-                gift_name = CATALOG_NAMES.get(tr["gift_key"], tr["gift_key"])
-                keyboard = {
-                    "inline_keyboard": [[
-                        {"text": "✅ ОК", "callback_data": f"tr_ok:{tr['id']}"},
-                        {"text": "❌ Отмена", "callback_data": f"tr_no:{tr['id']}"},
-                    ]]
-                }
-                res = await tg_post(session, "sendMessage", {
-                    "chat_id": tr["to_tg_id"],
-                    "text": f"🎁 Подарок <b>{gift_name}</b> от <code>{tr['from_tg_id']}</code>.\nНажми ОК для перевода.",
-                    "parse_mode": "HTML",
-                    "reply_markup": keyboard,
-                })
-                if res.get("ok"):
-                    async with pool.acquire() as conn:
-                        await conn.execute(
-                            "UPDATE trades SET tg_message_sent = TRUE, updated_at = $2 WHERE id = $1",
-                            tr["id"], int(time.time()),
-                        )
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            print("dispatch error:", e)
-        await asyncio.sleep(1.5)
-
-
-async def handle_command(pool, session: aiohttp.ClientSession, msg: dict) -> None:
-    text = (msg.get("text") or "").strip()
-    chat_id = msg["chat"]["id"]
-    from_user = msg.get("from") or {}
-    actor_id = int(from_user.get("id") or 0)
-    await db.ensure_user(pool, actor_id, username=str(from_user.get("username") or ""), first_name=str(from_user.get("first_name") or ""))
-
-    if text.startswith("/start"):
-        kb = []
-        if WEBAPP_URL.startswith("https://"):
-            kb.append([{"text": "🚀 Открыть PulseDrop Mini App", "web_app": {"url": WEBAPP_URL}}])
-        await tg_post(session, "sendMessage", {
-            "chat_id": chat_id,
-            "text": (
-                "PulseDrop v6.1 готов!\n"
-                f"Твой Telegram ID: <code>{actor_id}</code>\n"
-                "Для входа в кабинет на сайте используй <b>/login</b> (код на 10 минут).\n\n"
-                "Команды: /login, /participate, /me, /tag &lt;TEG&gt;\n"
-                "Админ: /mute, /unmute, /kick, /ban, /unban, /warn, /taggrant"
-            ),
-            "parse_mode": "HTML",
-            "reply_markup": {"inline_keyboard": kb} if kb else None,
-        })
+        await send_message(http, chat_id, f"Трейд <code>{trade_id}</code> создан и отправлен получателю.")
         return
 
-    if text.startswith("/login"):
-        code = await db.create_login_code(pool, actor_id, ttl_sec=600)
-        await tg_post(session, "sendMessage", {
-            "chat_id": chat_id,
-            "text": f"🔐 Одноразовый код входа в кабинет: <code>{code}</code>\nДействует 10 минут.",
-            "parse_mode": "HTML",
-        })
+    if cmd == "/say" and len(parts) >= 2:
+        msg_text = text.split(None, 1)[1].strip()[:400]
+        now = int(time.time())
+        sender_name = f"@{username}" if username else f"User#{uid}"
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO global_messages (sender_tg_id, sender_name, source, text, created_at) VALUES ($1, $2, 'bot', $3, $4)",
+                uid, sender_name, msg_text, now,
+            )
+        await send_message(http, chat_id, "Отправлено в глобал-чат.")
         return
 
-    if text.startswith("/participate"):
-        res = await db.award_participation(pool, actor_id, xp_gain=35, reason="bot_participate")
-        extra = f"\nОткрыты теги: {', '.join(res['unlocked'])}" if res["unlocked"] else ""
-        await tg_post(session, "sendMessage", {
-            "chat_id": chat_id,
-            "text": f"Участие засчитано! XP: <b>{res['xp']}</b>, теги: <code>{', '.join(res['tags']) or 'нет'}</code>{extra}",
-            "parse_mode": "HTML",
-        })
-        return
-
-    if text.startswith("/me"):
-        u = await db.ensure_user(pool, actor_id)
-        await tg_post(session, "sendMessage", {
-            "chat_id": chat_id,
-            "text": f"ID: <code>{actor_id}</code>\nXP: <b>{u['xp']}</b>\nТег: <code>{u['active_tag'] or 'нет'}</code>\nВарны: <b>{u['warns']}</b>",
-            "parse_mode": "HTML",
-        })
-        return
-
-    if text.startswith("/tag "):
-        tag = text.split(maxsplit=1)[1]
-        _, info = await db.equip_tag(pool, actor_id, tag)
-        await tg_post(session, "sendMessage", {"chat_id": chat_id, "text": info})
-        return
-
-    parts = text.split()
-    cmd = parts[0].lower()
-    if cmd in {"/mute", "/unmute", "/kick", "/ban", "/unban", "/warn", "/taggrant"}:
-        if not db.is_admin(actor_id):
-            await tg_post(session, "sendMessage", {"chat_id": chat_id, "text": "Нет прав админа."})
+    if cmd in {"/warn", "/mute", "/unmute", "/kick", "/ban", "/unban", "/grant", "/taggrant"}:
+        if not db.is_admin(uid):
+            await send_message(http, chat_id, "Нет прав админа.")
             return
-        if cmd == "/taggrant" and len(parts) >= 3:
-            target = int(parts[1])
-            tag = parts[2]
-            res = await db.grant_tag(pool, actor_id, target, tag, equip=True)
-            await tg_post(session, "sendMessage", {"chat_id": chat_id, "text": f"Тег {tag} выдан {target}. Активный: {res['active_tag']}"})
+        action = cmd.lstrip("/")
+        now = int(time.time())
+        if action == "grant" and len(parts) >= 2:
+            gift_key = parts[1].strip()
+            target = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else uid
+            gift_id = f"g_{uuid.uuid4().hex[:10]}"
+            async with pool.acquire() as conn:
+                await conn.execute("INSERT INTO gifts (id, gift_key, owner_tg_id, locked, created_at) VALUES ($1, $2, $3, FALSE, $4)", gift_id, gift_key, target, now)
+            await send_message(http, chat_id, f"Выдан <code>{gift_id}</code> ({gift_key}) -> {target}")
             return
-        if len(parts) >= 2:
+        if action == "taggrant" and len(parts) >= 3 and parts[1].isdigit():
             target = int(parts[1])
-            minutes = int(parts[2]) if (cmd == "/mute" and len(parts) >= 3 and parts[2].isdigit()) else 15
-            action = cmd.lstrip("/")
-            sync_status = await apply_chat_moderation(session, action, target, minutes)
-            now = int(time.time())
+            res = await db.grant_tag(pool, uid, target, parts[2], equip=True)
+            await send_message(http, chat_id, f"Тег выдан: {res}")
+            return
+        if len(parts) >= 2 and parts[1].isdigit():
+            target = int(parts[1])
+            minutes = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 15
+            sync = await apply_chat_moderation(http, action, target, minutes)
             async with pool.acquire() as conn:
                 if action == "mute":
                     await conn.execute("UPDATE users SET muted_until = $2 WHERE tg_id = $1", target, now + minutes * 60)
@@ -189,73 +230,103 @@ async def handle_command(pool, session: aiohttp.ClientSession, msg: dict) -> Non
                 elif action == "unban":
                     await conn.execute("UPDATE users SET banned = FALSE, muted_until = 0 WHERE tg_id = $1", target)
                 elif action == "warn":
-                    await conn.execute("UPDATE users SET warns = warns + 1 WHERE tg_id = $1", target)
-                await conn.execute(
-                    "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, $3, $4, $5)",
-                    actor_id, target, action, f"bot:{sync_status}", now,
-                )
-            await tg_post(session, "sendMessage", {"chat_id": chat_id, "text": f"Готово: {action} -> {target} ({sync_status})"})
+                    row = await conn.fetchrow("UPDATE users SET warns = warns + 1 WHERE tg_id = $1 RETURNING warns", target)
+                    if row and row["warns"] >= 3:
+                        await conn.execute("UPDATE users SET muted_until = $2 WHERE tg_id = $1", target, now + 3600)
+                await conn.execute("INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, $3, $4, $5)", uid, target, action, f"bot min={minutes} {sync}", now)
+            await send_message(http, chat_id, f"Модерация {action} -> {target} ({sync})")
+            return
 
 
-async def polling_loop(pool, session: aiohttp.ClientSession) -> None:
+async def handle_callback(pool, http: aiohttp.ClientSession, cq: dict) -> None:
+    cq_id = cq.get("id", "")
+    data = str(cq.get("data") or "")
+    from_user = cq.get("from") or {}
+    uid = int(from_user.get("id") or 0)
+    chat_id = int(((cq.get("message") or {}).get("chat") or {}).get("id") or uid)
+
+    if data == "act:participate":
+        info = await db.award_participation(pool, uid, xp_gain=25, reason="btn_participate")
+        await answer_callback(http, cq_id, f"+25 XP (всего {info['xp']})")
+        await send_message(http, chat_id, f"XP: <b>{info['xp']}</b> · Теги: {', '.join(info['tags']) or '—'}")
+        return
+    if data == "act:login":
+        code = await db.create_login_code(pool, uid, ttl_sec=600)
+        await answer_callback(http, cq_id, "Код создан")
+        await send_message(http, chat_id, f"Код входа: <code>{code}</code>")
+        return
+
+    if data.startswith(("trade_ok:", "trade_no:")):
+        action, trade_id = data.split(":", 1)
+        now = int(time.time())
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                tr = await conn.fetchrow("SELECT * FROM trades WHERE id = $1 FOR UPDATE", trade_id)
+                if not tr or tr["status"] != "pending":
+                    await answer_callback(http, cq_id, "Сделка уже закрыта", show_alert=True)
+                    return
+                if uid != tr["to_tg_id"] and not db.is_admin(uid):
+                    await answer_callback(http, cq_id, "Только получатель может ответить", show_alert=True)
+                    return
+                if action == "trade_ok":
+                    await conn.execute("UPDATE gifts SET owner_tg_id = $1, locked = FALSE WHERE id = $2", tr["to_tg_id"], tr["gift_id"])
+                    await conn.execute("UPDATE trades SET status = 'accepted', updated_at = $1 WHERE id = $2", now, trade_id)
+                    await answer_callback(http, cq_id, "Подарок принят!")
+                    await send_message(http, tr["from_tg_id"], f"Трейд <code>{trade_id}</code> принят.")
+                else:
+                    await conn.execute("UPDATE gifts SET locked = FALSE WHERE id = $1", tr["gift_id"])
+                    await conn.execute("UPDATE trades SET status = 'declined', updated_at = $1 WHERE id = $2", now, trade_id)
+                    await answer_callback(http, cq_id, "Сделка отклонена")
+                    await send_message(http, tr["from_tg_id"], f"Трейд <code>{trade_id}</code> отклонён.")
+
+
+async def dispatch_trades_loop(pool, http: aiohttp.ClientSession) -> None:
+    while True:
+        try:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch("SELECT * FROM trades WHERE status = 'pending' AND tg_message_sent = FALSE ORDER BY created_at ASC LIMIT 20")
+            for tr in rows:
+                user = await db.ensure_user(pool, tr["to_tg_id"])
+                if not user.get("consent_notify", True):
+                    async with pool.acquire() as conn:
+                        await conn.execute("UPDATE trades SET tg_message_sent = TRUE WHERE id = $1", tr["id"])
+                    continue
+                kb = {"inline_keyboard": [[
+                    {"text": "✅ Принять", "callback_data": f"trade_ok:{tr['id']}"},
+                    {"text": "❌ Отклонить", "callback_data": f"trade_no:{tr['id']}"},
+                ]]}
+                res = await send_message(http, tr["to_tg_id"], f"Тебе предлагают подарок <b>{tr['gift_key']}</b> от <code>{tr['from_tg_id']}</code>.", kb)
+                if res.get("ok"):
+                    async with pool.acquire() as conn:
+                        await conn.execute("UPDATE trades SET tg_message_sent = TRUE WHERE id = $1", tr["id"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print("dispatch_trades_loop error:", exc)
+        await asyncio.sleep(4)
+
+
+async def polling_loop(pool, http: aiohttp.ClientSession) -> None:
     offset = 0
     while True:
         try:
-            async with session.get(f"{API_BASE}/getUpdates", params={"offset": offset, "timeout": 25}, timeout=35) as resp:
-                data = await resp.json(content_type=None)
-            for upd in data.get("result") or []:
-                offset = upd["update_id"] + 1
-                if upd.get("message"):
-                    await handle_command(pool, session, upd["message"])
-                    continue
-                cq = upd.get("callback_query")
-                if not cq:
-                    continue
-                payload = cq.get("data", "")
-                if payload.startswith("tr_ok:") or payload.startswith("tr_no:"):
-                    accept = payload.startswith("tr_ok:")
-                    trade_id = payload.split(":", 1)[1]
-                    actor_id = int(cq["from"]["id"])
-                    now = int(time.time())
-                    async with pool.acquire() as conn:
-                        async with conn.transaction():
-                            tr = await conn.fetchrow("SELECT * FROM trades WHERE id = $1 FOR UPDATE", trade_id)
-                            if not tr or tr["status"] != "pending" or tr["to_tg_id"] != actor_id:
-                                await tg_post(session, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": "Недоступно", "show_alert": True})
-                                continue
-                            if accept:
-                                await conn.execute("UPDATE gifts SET owner_tg_id = $2, locked = FALSE WHERE id = $1", tr["gift_id"], tr["to_tg_id"])
-                                await conn.execute("UPDATE trades SET status = 'completed', updated_at = $2 WHERE id = $1", trade_id, now)
-                                msg_txt = "Подарок переведён!"
-                            else:
-                                await conn.execute("UPDATE gifts SET locked = FALSE WHERE id = $1", tr["gift_id"])
-                                await conn.execute("UPDATE trades SET status = 'cancelled', updated_at = $2 WHERE id = $1", trade_id, now)
-                                msg_txt = "Трейд отменён."
-                    await db.award_participation(pool, actor_id, xp_gain=20, reason="trade_resolve")
-                    await tg_post(session, "answerCallbackQuery", {"callback_query_id": cq["id"], "text": msg_txt})
-                    sender = await db.ensure_user(pool, tr["from_tg_id"])
-                    if sender["consent_notify"]:
-                        gift_name = CATALOG_NAMES.get(tr["gift_key"], tr["gift_key"])
-                        final_txt = f"✅ Подарок <b>{gift_name}</b> переведён." if accept else f"❌ Трейд <b>{gift_name}</b> отменён."
-                        await tg_post(session, "sendMessage", {"chat_id": tr["from_tg_id"], "text": final_txt, "parse_mode": "HTML"})
+            res = await tg_call(http, "getUpdates", {"offset": offset, "timeout": 25})
+            if not res.get("ok"):
+                await asyncio.sleep(3)
+                continue
+            for upd in res.get("result") or []:
+                offset = int(upd["update_id"]) + 1
+                if "callback_query" in upd:
+                    await handle_callback(pool, http, upd["callback_query"])
+                elif "message" in upd:
+                    msg = upd["message"]
+                    text = str(msg.get("text") or "").strip()
+                    chat_id = int((msg.get("chat") or {}).get("id") or 0)
+                    user = msg.get("from") or {}
+                    if text and chat_id:
+                        await handle_command(pool, http, chat_id, user, text)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            print("polling error:", e)
-            await asyncio.sleep(2)
-
-
-async def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is required")
-    pool = await db.create_pool()
-    await db.init_schema(pool)
-    try:
-        async with aiohttp.ClientSession() as session:
-            await asyncio.gather(dispatch_trades_loop(pool, session), polling_loop(pool, session))
-    finally:
-        await pool.close()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+        except Exception as exc:
+            print("polling_loop error:", exc)
+            await asyncio.sleep(3)
