@@ -6,10 +6,20 @@ const tgUser = tg && tg.initDataUnsafe ? tg.initDataUnsafe.user : null;
 const isTma = Boolean(initData.length > 0);
 if (tg) { tg.ready(); tg.expand(); }
 
+const PAGE_TITLES = {
+  cabinet: "Кабинет и метрики за 30 дней",
+  gifts: "Подарки и теги",
+  global: "Глобал-чат",
+  cli: "Командная строка PulseDrop",
+};
+
+const sidebar = document.getElementById("sidebar");
+const backdrop = document.getElementById("drawer-backdrop");
 const modeBadge = document.getElementById("mode-badge");
 const botBadge = document.getElementById("bot-badge");
 const userChip = document.getElementById("user-chip");
 const tagChip = document.getElementById("tag-chip");
+const pageTitle = document.getElementById("page-title");
 const tagsBar = document.getElementById("tags-bar");
 const giftsGrid = document.getElementById("gifts-grid");
 const sendBtn = document.getElementById("btn-send-trade");
@@ -17,6 +27,9 @@ const recipientInput = document.getElementById("recipient-id");
 const banner = document.getElementById("trade-banner");
 const cliOut = document.getElementById("cli-out");
 const cliInput = document.getElementById("cli-input");
+const dockInput = document.getElementById("dock-cli-input");
+const dockLast = document.getElementById("dock-cli-last");
+const cliModeHint = document.getElementById("cli-mode-hint");
 const tmaPill = document.getElementById("tma-pill");
 const webLoginCard = document.getElementById("web-login-card");
 const webIdInput = document.getElementById("web-tg-id");
@@ -27,15 +40,27 @@ let lastGifts = [];
 let profile = null;
 let authMode = isTma ? "tma" : "guest";
 
-function getSessionToken() {
-  return localStorage.getItem(STORAGE_TOKEN_KEY) || "";
+function setDrawer(open) {
+  sidebar.classList.toggle("open", open);
+  backdrop.classList.toggle("hidden", !open);
+}
+document.getElementById("btn-menu").addEventListener("click", () => setDrawer(true));
+backdrop.addEventListener("click", () => setDrawer(false));
+
+function switchTab(tab) {
+  if (!PAGE_TITLES[tab]) return false;
+  document.querySelectorAll(".nav-item").forEach((x) => x.classList.toggle("active", x.dataset.tab === tab));
+  document.querySelectorAll(".tab-view").forEach((x) => x.classList.toggle("active", x.id === `tab-${tab}`));
+  pageTitle.textContent = PAGE_TITLES[tab];
+  setDrawer(false);
+  return true;
 }
 
+function getSessionToken() { return localStorage.getItem(STORAGE_TOKEN_KEY) || ""; }
 function getViewerId() {
   if (isTma && tgUser?.id) return String(tgUser.id);
   return localStorage.getItem(STORAGE_ID_KEY) || "";
 }
-
 function headers(json = true) {
   const h = {};
   if (json) h["Content-Type"] = "application/json";
@@ -44,12 +69,11 @@ function headers(json = true) {
   if (tok) h["X-Session-Token"] = tok;
   return h;
 }
-
 function logCli(line) {
   cliOut.textContent += `${line}\n`;
   cliOut.scrollTop = cliOut.scrollHeight;
+  dockLast.textContent = line;
 }
-
 function fmtUptime(sec) {
   const s = Number(sec || 0);
   if (s < 60) return `${s}s`;
@@ -57,6 +81,56 @@ function fmtUptime(sec) {
   if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);
   return `${h}h ${m % 60}m`;
+}
+
+document.getElementById("btn-theme").addEventListener("click", () => {
+  document.body.classList.toggle("theme-terminal");
+});
+
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+async function connectById(val) {
+  const clean = String(val || "").trim();
+  if (!/^\d+$/.test(clean)) return false;
+  localStorage.setItem(STORAGE_ID_KEY, clean);
+  webIdInput.value = clean;
+  await Promise.all([loadProfile(), loadGifts(), loadSummary()]);
+  banner.textContent = `Подключён ID ${clean} (режим просмотра).`;
+  return true;
+}
+
+async function connectByCode(code) {
+  const clean = String(code || "").trim();
+  if (!clean) return false;
+  const res = await fetch("/api/auth/code", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ code: clean }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!data.ok) {
+    banner.textContent = data.error || "Ошибка кода";
+    logCli(`[ERR] ${data.error || "Код не принят"}`);
+    return false;
+  }
+  localStorage.setItem(STORAGE_TOKEN_KEY, data.token);
+  localStorage.setItem(STORAGE_ID_KEY, String(data.tg_id));
+  await Promise.all([loadProfile(), loadGifts(), loadSummary()]);
+  banner.textContent = `Сессия подключена по коду (ID ${data.tg_id}).`;
+  logCli(`[OK] Подключена сессия ID ${data.tg_id}`);
+  return true;
+}
+
+function logoutSession() {
+  localStorage.removeItem(STORAGE_TOKEN_KEY);
+  localStorage.removeItem(STORAGE_ID_KEY);
+  profile = null;
+  authMode = isTma ? "tma" : "guest";
+  renderProfile();
+  document.getElementById("cab-sub").textContent = "Сессия отключена.";
+  logCli("[OK] Сессия очищена.");
 }
 
 async function loadStats() {
@@ -72,63 +146,27 @@ async function loadStats() {
   botBadge.textContent = st.bot_online ? "BOT: ONLINE" : "BOT: OFF";
 }
 
-document.getElementById("btn-theme").addEventListener("click", () => {
-  document.body.classList.toggle("theme-cli");
-});
-
-document.querySelectorAll(".tab").forEach((b) => {
-  b.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((x) => x.classList.remove("active"));
-    document.querySelectorAll(".panel").forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    document.getElementById(`tab-${b.dataset.tab}`).classList.add("active");
-  });
-});
-
 document.getElementById("id-login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const val = webIdInput.value.trim();
-  if (!val) return;
-  localStorage.setItem(STORAGE_ID_KEY, val);
-  await Promise.all([loadProfile(), loadGifts(), loadSummary()]);
-  banner.textContent = `Открыт профиль Telegram ID ${val} (просмотр).`;
+  await connectById(webIdInput.value);
 });
 
 document.getElementById("code-login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const code = codeInput.value.trim();
-  if (!code) return;
-  const res = await fetch("/api/auth/code", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!data.ok) {
-    banner.textContent = data.error || "Ошибка кода";
-    return;
-  }
-  localStorage.setItem(STORAGE_TOKEN_KEY, data.token);
-  localStorage.setItem(STORAGE_ID_KEY, String(data.tg_id));
-  codeInput.value = "";
-  banner.textContent = `Вход выполнен по коду бота (ID ${data.tg_id}).`;
-  await Promise.all([loadProfile(), loadGifts(), loadSummary()]);
+  const ok = await connectByCode(codeInput.value);
+  if (ok) codeInput.value = "";
 });
 
-document.getElementById("btn-logout").addEventListener("click", async () => {
-  localStorage.removeItem(STORAGE_TOKEN_KEY);
-  localStorage.removeItem(STORAGE_ID_KEY);
-  profile = null;
-  authMode = isTma ? "tma" : "guest";
-  renderProfile();
-  document.getElementById("cab-sub").textContent = "Сессия отозвана.";
-});
+document.getElementById("btn-logout").addEventListener("click", logoutSession);
 
 function renderProfile() {
-  const labelMap = { tma: "MINI APP", bot_code: "BOT CODE", id_view: "ID VIEW", guest: "WEB" };
-  modeBadge.textContent = labelMap[authMode] || "WEB";
-  tmaPill.textContent = isTma ? "TMA HMAC OK" : "Только в TMA";
-  cliInput.disabled = !isTma;
+  const labels = { tma: "MINI APP", bot_code: "BOT CODE", id_view: "ID VIEW", guest: "WEB" };
+  modeBadge.textContent = labels[authMode] || "WEB";
+  tmaPill.textContent = isTma ? "TMA HMAC OK" : "TMA для действий";
+  tmaPill.classList.toggle("warn", !isTma);
+  cliModeHint.textContent = isTma
+    ? "Mini App: доступны все команды и модерация"
+    : "Web/Code: connect, code, tab, theme, status, logout";
   webLoginCard.classList.toggle("hidden", isTma);
 
   const uid = profile?.tg_id || getViewerId() || "";
@@ -145,10 +183,10 @@ function renderProfile() {
 
   const tags = profile?.tags || [];
   tagsBar.innerHTML = tags.length
-    ? tags.map((t) => `<button type="button" class="tag-pill ${profile.active_tag === t ? "active" : ""}" data-tag="${t}">${t}</button>`).join("")
-    : `<span class="muted-xs">Тегов пока нет — нажми «Участвовать (+XP)» в Mini App или напиши /participate в боте.</span>`;
+    ? tags.map((t) => `<button type="button" class="tag-chip ${profile.active_tag === t ? "active" : ""}" data-tag="${t}">${t}</button>`).join("")
+    : `<span class="muted">Тегов пока нет — нажми «Участвовать (+XP)» в TMA или /participate в боте.</span>`;
 
-  tagsBar.querySelectorAll(".tag-pill").forEach((btn) => {
+  tagsBar.querySelectorAll(".tag-chip").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const res = await fetch("/api/tag/equip", { method: "POST", headers: headers(), body: JSON.stringify({ tag: btn.dataset.tag }) });
       const data = await res.json().catch(() => ({}));
@@ -165,11 +203,7 @@ async function loadProfile() {
   const q = !isTma && !tok && vid ? `?tg_id=${encodeURIComponent(vid)}` : "";
   const res = await fetch(`/api/profile${q}`, { headers: headers(false) });
   const data = await res.json().catch(() => ({}));
-  if (data.ok) {
-    profile = data.profile;
-    authMode = data.auth_mode || authMode;
-    renderProfile();
-  }
+  if (data.ok) { profile = data.profile; authMode = data.auth_mode || authMode; renderProfile(); }
 }
 
 async function loadSummary() {
@@ -197,12 +231,12 @@ async function loadSummary() {
   const bars = document.getElementById("activity-bars");
   const series = s.daily_series || [];
   if (!series.length) {
-    bars.innerHTML = `<span class="muted-xs">Метрики отключены в настройках согласия.</span>`;
+    bars.innerHTML = `<span class="muted">Метрики отключены в настройках согласия.</span>`;
   } else {
     const maxVal = Math.max(1, ...series.map((x) => x.count));
     bars.innerHTML = series.map((x) => {
       const h = Math.max(4, Math.round((x.count / maxVal) * 100));
-      return `<div class="bar" style="height:${h}%" title="${x.count} сообщ."></div>`;
+      return `<div class="bar-col" style="height:${h}%" title="${x.count} сообщ."></div>`;
     }).join("");
   }
 }
@@ -244,13 +278,13 @@ async function loadGifts() {
 
 function renderGifts() {
   giftsGrid.innerHTML = lastGifts.map((g) => `
-    <button type="button" class="gift-tile ${selectedGift?.id === g.id ? "selected" : ""}" data-id="${g.id}">
+    <button type="button" class="gift-card ${selectedGift?.id === g.id ? "selected" : ""}" data-id="${g.id}">
       <img src="${g.sticker_url || ""}" alt="${g.name}" />
       <strong>${g.name}</strong>
-      <span class="muted-xs">${g.preview ? "Каталог" : (g.locked ? "В сделке" : "Свободен")}</span>
+      <span class="muted">${g.preview ? "Каталог" : (g.locked ? "В сделке" : "Свободен")}</span>
     </button>
-  `).join("") || `<span class="muted-xs">Инвентарь пуст.</span>`;
-  giftsGrid.querySelectorAll(".gift-tile").forEach((btn) => {
+  `).join("") || `<span class="muted">Инвентарь пуст.</span>`;
+  giftsGrid.querySelectorAll(".gift-card").forEach((btn) => {
     btn.addEventListener("click", () => {
       const item = lastGifts.find((x) => x.id === btn.dataset.id);
       if (!item || item.locked || item.preview || !isTma) return;
@@ -264,9 +298,7 @@ function renderGifts() {
 document.getElementById("btn-refresh").addEventListener("click", async () => {
   await Promise.all([loadStats(), loadGifts(), loadProfile(), loadSummary()]);
 });
-document.getElementById("btn-participate").addEventListener("click", async () => {
-  await runCommand("participate");
-});
+document.getElementById("btn-participate").addEventListener("click", () => runCommand("participate"));
 
 sendBtn.addEventListener("click", async () => {
   const toId = Number(recipientInput.value.trim());
@@ -285,7 +317,7 @@ async function loadGlobal() {
   if (!data.ok) return;
   const log = document.getElementById("global-log");
   log.innerHTML = (data.messages || []).map((m) => `
-    <div class="msg">
+    <div class="msg-bubble">
       <div class="msg-meta">${m.active_tag ? `[${m.active_tag}] ` : ""}${escapeHtml(m.sender_name)} · ${escapeHtml(m.source)}</div>
       <div>${escapeHtml(m.text)}</div>
     </div>
@@ -310,15 +342,46 @@ document.getElementById("global-form").addEventListener("submit", async (e) => {
 });
 
 async function runCommand(cmd) {
-  if (!isTma) { logCli("[ERR] Команды доступны только в Telegram Mini App."); return; }
-  logCli(`pulsedrop> ${cmd}`);
-  const parts = cmd.trim().split(/\s+/);
+  const raw = String(cmd || "").trim();
+  if (!raw) return;
+  logCli(`pulsedrop> ${raw}`);
+  const parts = raw.split(/\s+/);
   const head = (parts[0] || "").toLowerCase();
-  if (head === "clear") { cliOut.textContent = ""; return; }
+
+  if (head === "clear") { cliOut.textContent = ""; dockLast.textContent = "Консоль очищена."; return; }
   if (head === "help") {
-    logCli("participate | me | gifts | tag <TEG> | grant <gift_key> | taggrant <id> <TEG> | mute <id> <min> | unmute <id> | kick <id> | ban <id> | unban <id> | warn <id> | say <text>");
+    logCli("Локальные: connect <id> | code <CODE> | tab <cabinet|gifts|global|cli> | theme | status | logout | clear");
+    logCli("TMA/Сервер: participate | me | gifts | tag <TEG> | grant <gift_key> | taggrant <id> <TEG> | mute <id> <min> | ban <id> | kick <id> | warn <id> | say <text>");
     return;
   }
+  if (head === "theme") {
+    document.body.classList.toggle("theme-terminal");
+    logCli(`[OK] Тема: ${document.body.classList.contains("theme-terminal") ? "terminal" : "slate"}`);
+    return;
+  }
+  if (head === "tab" && parts[1]) {
+    const ok = switchTab(parts[1].toLowerCase());
+    logCli(ok ? `[OK] Раздел: ${parts[1]}` : "[ERR] Разделы: cabinet, gifts, global, cli");
+    return;
+  }
+  if (head === "status") {
+    await loadStats();
+    logCli(`[STATUS] mode=${authMode} tma=${isTma} id=${getViewerId() || "none"} bot=${botBadge.textContent}`);
+    return;
+  }
+  if (head === "connect" && parts[1]) {
+    const ok = await connectById(parts[1]);
+    logCli(ok ? `[OK] Подключён ID ${parts[1]}` : "[ERR] Нужен числовой Telegram ID");
+    return;
+  }
+  if (head === "code" && parts[1]) {
+    await connectByCode(parts[1]);
+    return;
+  }
+  if (head === "logout") { logoutSession(); return; }
+
+  if (!isTma) { logCli("[ERR] Серверные команды доступны только в Telegram Mini App."); return; }
+
   if (head === "participate") {
     const res = await fetch("/api/chat/global", { method: "POST", headers: headers(), body: JSON.stringify({ text: "⚡ участие", source: "tma-cli" }) });
     const data = await res.json();
@@ -358,13 +421,13 @@ async function runCommand(cmd) {
     return;
   }
   if (head === "say" && parts.length > 1) {
-    const text = cmd.slice(4).trim();
+    const text = raw.slice(4).trim();
     await fetch("/api/chat/global", { method: "POST", headers: headers(), body: JSON.stringify({ text, source: "tma-cli" }) });
     await Promise.all([loadGlobal(), loadStats(), loadSummary()]);
     logCli("[OK]");
     return;
   }
-  logCli("[ERR] Неизвестная команда");
+  logCli("[ERR] Неизвестная команда. Напиши help");
 }
 
 document.getElementById("cli-form").addEventListener("submit", (e) => {
@@ -374,7 +437,13 @@ document.getElementById("cli-form").addEventListener("submit", (e) => {
   cliInput.value = "";
   runCommand(cmd);
 });
-
+document.getElementById("dock-cli-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const cmd = dockInput.value.trim();
+  if (!cmd) return;
+  dockInput.value = "";
+  runCommand(cmd);
+});
 document.querySelectorAll(".quick").forEach((b) => b.addEventListener("click", () => runCommand(b.dataset.cmd)));
 
 function escapeHtml(s) {
@@ -382,7 +451,7 @@ function escapeHtml(s) {
 }
 
 webIdInput.value = localStorage.getItem(STORAGE_ID_KEY) || "";
-logCli("PulseDrop v6.1 CLI ready. Type: help");
+logCli("PulseDrop v6.3 CLI ready. Type: help");
 renderProfile();
 loadStats();
 loadProfile();
