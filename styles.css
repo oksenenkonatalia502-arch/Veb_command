@@ -178,4 +178,10 @@ input { width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid 
   .icon-btn { display: inline-flex; }
   .grid-2 { grid-template-columns: 1fr; }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}.admin-form { display: grid; gap: 10px; }
+.select-inp {
+  width: 100%; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--text); font-family: inherit;
 }
+.compact-log { height: 180px; min-height: 180px; }
+
