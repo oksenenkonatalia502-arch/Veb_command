@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PulseDrop v6.1 — Кабинет, 30д метрики и доступы</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="theme-cli">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">Pulse<span>Drop</span> v6.1</span>
+      <span id="mode-badge" class="badge">WEB</span>
+      <span id="bot-badge" class="badge">BOT: ...</span>
+      <span id="user-chip" class="chip">Гость</span>
+      <span id="tag-chip" class="chip">XP: 0</span>
+    </div>
+    <div class="row-gap">
+      <button id="btn-theme" class="btn-ghost" type="button">CLI / Неон</button>
+      <button id="btn-participate" class="btn-primary" type="button">Участвовать (+XP)</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="stats-grid">
+      <div class="stat-card"><span class="stat-label">Участники</span><strong id="st-users">0</strong></div>
+      <div class="stat-card"><span class="stat-label">Подарки</span><strong id="st-gifts">0</strong></div>
+      <div class="stat-card"><span class="stat-label">Сделки (актив)</span><strong id="st-trades">0 / 0</strong></div>
+      <div class="stat-card"><span class="stat-label">Сообщения</span><strong id="st-msgs">0</strong></div>
+      <div class="stat-card"><span class="stat-label">Аптайм</span><strong id="st-uptime">0s</strong></div>
+    </section>
+
+    <section id="web-login-card" class="card">
+      <div class="card-head">
+        <div>
+          <h2>Вход в кабинет (ID или код из бота /login)</h2>
+          <p class="muted-xs">Вход по ID открывает просмотр. Код из <code>/login</code> в боте выдаёт подписанную сессию для управления согласиями.</p>
+        </div>
+      </div>
+      <div class="auth-grid">
+        <form id="id-login-form" class="send-grid">
+          <input id="web-tg-id" type="number" placeholder="Telegram ID (просмотр)" required />
+          <button class="btn-ghost" type="submit">По ID</button>
+        </form>
+        <form id="code-login-form" class="send-grid">
+          <input id="bot-login-code" type="text" maxlength="16" placeholder="Код из /login" required />
+          <button class="btn-primary" type="submit">Войти по коду</button>
+        </form>
+      </div>
+      <details class="guide">
+        <summary>Инструкция: как зайти и выдать доступы</summary>
+        <ol class="muted-xs">
+          <li>Напиши боту <b>/start</b> (покажет ID) или <b>/login</b> (выдаст одноразовый код на 10 минут).</li>
+          <li>Для полного доступа (трейды, теги, CLI, админка) открывай сайт через кнопку <b>Mini App</b>.</li>
+          <li>Настрой тумблеры согласий во вкладке <b>Кабинет</b> — сервер сам агрегирует метрики за 30 дней.</li>
+        </ol>
+      </details>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="cabinet" type="button">Кабинет (30д)</button>
+      <button class="tab" data-tab="gifts" type="button">Подарки и теги</button>
+      <button class="tab" data-tab="global" type="button">Глобал-чат</button>
+      <button class="tab" data-tab="cli" type="button">CLI (TMA)</button>
+    </nav>
+
+    <section id="tab-cabinet" class="panel active">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Метрики за 30 дней</h2>
+            <p id="cab-sub" class="muted-xs">Войди по ID, коду /login или открой Mini App.</p>
+          </div>
+          <button id="btn-cab-refresh" class="btn-ghost" type="button">Обновить</button>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi"><span class="stat-label">Сообщений (30д)</span><strong id="m-msgs">—</strong></div>
+          <div class="kpi"><span class="stat-label">Сделок завершено</span><strong id="m-trades">0</strong></div>
+          <div class="kpi"><span class="stat-label">Подарков (в сделке)</span><strong id="m-gifts">0 (0)</strong></div>
+          <div class="kpi"><span class="stat-label">Варны / Логи</span><strong id="m-warns">0 / 0</strong></div>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="card-head">
+            <span id="xp-next-label" class="muted-xs">До следующего тега: —</span>
+            <span id="xp-pct" class="muted-xs">0%</span>
+          </div>
+          <div class="progress-bar"><div id="xp-fill" class="progress-fill" style="width:0%"></div></div>
+        </div>
+
+        <div>
+          <span class="stat-label">Активность по дням (глобал-чат)</span>
+          <div id="activity-bars" class="bars"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Доступы и согласия (opt-in)</h2>
+          <button id="btn-logout" class="btn-ghost" type="button">Выйти / отозвать</button>
+        </div>
+        <label class="toggle-row"><input id="c-metrics" type="checkbox" checked /> Учитывать и показывать метрики за 30 дней</label>
+        <label class="toggle-row"><input id="c-notify" type="checkbox" checked /> Уведомления о сделках в Telegram-боте</label>
+        <label class="toggle-row"><input id="c-tag" type="checkbox" checked /> Показывать активный тег в глобал-чате</label>
+        <div class="row-gap">
+          <button id="btn-save-consents" class="btn-primary" type="button">Сохранить согласия</button>
+          <span id="consent-status" class="muted-xs"></span>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-gifts" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Мои теги за участие</h2>
+          <span class="muted-xs">Авто-открытие на 50 / 150 / 300 XP</span>
+        </div>
+        <div id="tags-bar" class="row-gap"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Инвентарь подарков</h2>
+          <button id="btn-refresh" class="btn-ghost" type="button">Обновить</button>
+        </div>
+        <div id="gifts-grid" class="gifts-grid"></div>
+        <div class="send-grid">
+          <input id="recipient-id" type="number" placeholder="Telegram ID получателя" />
+          <button id="btn-send-trade" class="btn-primary" type="button" disabled>Отправить в боте</button>
+        </div>
+        <div id="trade-banner" class="banner">Войди по ID, коду /login или открой Mini App.</div>
+      </div>
+    </section>
+
+    <section id="tab-global" class="panel">
+      <div class="card">
+        <h2>Глобал-чат</h2>
+        <div id="global-log" class="chat-log tall"></div>
+        <form id="global-form" class="chat-form">
+          <input id="global-input" type="text" maxlength="400" placeholder="Сообщение (+15 XP в Mini App)..." required />
+          <button class="btn-primary" type="submit">Отправить</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="tab-cli" class="panel">
+      <div class="card">
+        <div class="card-head">
+          <h2>Pulse CLI (только Telegram Mini App)</h2>
+          <span id="tma-pill" class="pill-warn">Требуется TMA</span>
+        </div>
+        <div class="row-gap">
+          <button class="btn-ghost quick" data-cmd="participate" type="button">participate</button>
+          <button class="btn-ghost quick" data-cmd="me" type="button">me</button>
+          <button class="btn-ghost quick" data-cmd="gifts" type="button">gifts</button>
+          <button class="btn-ghost quick" data-cmd="grant gift_crown" type="button">grant crown</button>
+        </div>
+        <div id="cli-out" class="cli-out"></div>
+        <form id="cli-form" class="cli-form">
+          <span class="prompt">pulsedrop&gt;</span>
+          <input id="cli-input" type="text" placeholder="help | participate | tag ACTIVE | grant gift_crown | mute 123 15 | ban 123 | kick 123 | warn 123 | taggrant 123 VIP" />
+          <button class="btn-primary" type="submit">Run</button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
