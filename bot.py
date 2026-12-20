@@ -75,7 +75,7 @@ def main_keyboard() -> dict:
     return {
         "keyboard": [
             [{"text": "⚡ Участвовать"}, {"text": "📊 Кабинет 30д"}],
-            [{"text": "🎁 Инвентарь"}, {"text": "🔑 Код /login"}],
+            [{"text": "🏆 Топы"}, {"text": "🔑 Код /login"}],
         ],
         "resize_keyboard": True,
     }
@@ -102,10 +102,10 @@ async def handle_command(pool, http: aiohttp.ClientSession, chat_id: int, user: 
             http,
             chat_id,
             "<b>PulseDrop Bot</b>\n"
-            "90% действий работает прямо здесь:\n"
-            "• /participate — получить XP и теги\n"
-            "• /me — статистика за 30 дней\n"
-            "• /login — одноразовый код для веба\n"
+            "• /participate — XP и теги\n"
+            "• /me — кабинет за 30 дней\n"
+            "• /top — лидерборды (CHAMPION, БОЛТЛИВЫЙ, LEGEND)\n"
+            "• /login — код входа в веб\n"
             "• /inventory — подарки\n"
             "• /send &lt;tg_id&gt; &lt;gift_id&gt; — трейд\n"
             "• /tag &lt;TEG&gt; — надеть тег\n"
@@ -113,7 +113,7 @@ async def handle_command(pool, http: aiohttp.ClientSession, chat_id: int, user: 
             reply_markup={
                 "inline_keyboard": [
                     [{"text": "Открыть Mini App", "web_app": {"url": WEBAPP_URL}}],
-                    [{"text": "⚡ Участвовать", "callback_data": "act:participate"}, {"text": "🔑 Код входа", "callback_data": "act:login"}],
+                    [{"text": "⚡ Участвовать", "callback_data": "act:participate"}, {"text": "🏆 Топы", "callback_data": "act:top"}],
                 ]
             },
         )
@@ -127,7 +127,29 @@ async def handle_command(pool, http: aiohttp.ClientSession, chat_id: int, user: 
 
     if cmd == "/login" or text == "🔑 Код /login":
         code = await db.create_login_code(pool, uid, ttl_sec=600)
-        await send_message(http, chat_id, f"Код входа (10 мин): <code>{code}</code>\nВставь его на сайте в «Войти по коду».")
+        await send_message(http, chat_id, f"Код входа (10 мин): <code>{code}</code>")
+        return
+
+    if cmd in {"/top", "/lb", "/leaders"} or text == "🏆 Топы":
+        lb = await db.get_leaderboards(pool, limit=5)
+
+        def fmt_xp(rows):
+            return "\n".join(f"{i}. <code>{r['tg_id']}</code> @{r['username'] or 'anon'} — <b>{r['xp']} XP</b>" for i, r in enumerate(rows, 1)) or "пока пусто"
+
+        def fmt_msg(rows):
+            return "\n".join(f"{i}. <code>{r['tg_id']}</code> {r['label']} — <b>{r['messages_count']}</b>" for i, r in enumerate(rows, 1)) or "пока пусто"
+
+        def fmt_ban(rows):
+            return "\n".join(f"{i}. <code>{r['tg_id']}</code> — <b>{r['bans_count']} банов</b>" for i, r in enumerate(rows, 1)) or "пока пусто"
+
+        await send_message(
+            http,
+            chat_id,
+            "<b>🏆 Лидерборды PulseDrop</b>\n\n"
+            "<b>⚡ XP (1 место → CHAMPION):</b>\n" + fmt_xp(lb["xp"]) + "\n\n"
+            "<b>💬 Сообщения (1 место → БОЛТЛИВЫЙ):</b>\n" + fmt_msg(lb["messages"]) + "\n\n"
+            "<b>🔨 Баны (1 место → LEGEND):</b>\n" + fmt_ban(lb["bans"]),
+        )
         return
 
     if cmd == "/me" or text == "📊 Кабинет 30д":
@@ -146,11 +168,11 @@ async def handle_command(pool, http: aiohttp.ClientSession, chat_id: int, user: 
         return
 
     if cmd == "/tag" and len(parts) >= 2:
-        ok, msg = await db.equip_tag(pool, uid, parts[1])
+        _, msg = await db.equip_tag(pool, uid, parts[1])
         await send_message(http, chat_id, msg)
         return
 
-    if cmd == "/inventory" or text == "🎁 Инвентарь":
+    if cmd == "/inventory":
         async with pool.acquire() as conn:
             rows = await conn.fetch("SELECT id, gift_key, locked FROM gifts WHERE owner_tg_id = $1 ORDER BY created_at DESC LIMIT 20", uid)
         if not rows:
@@ -182,7 +204,7 @@ async def handle_command(pool, http: aiohttp.ClientSession, chat_id: int, user: 
                     """,
                     trade_id, gift_id, gift["gift_key"], uid, to_id, now,
                 )
-        await send_message(http, chat_id, f"Трейд <code>{trade_id}</code> создан и отправлен получателю.")
+        await send_message(http, chat_id, f"Трейд <code>{trade_id}</code> создан.")
         return
 
     if cmd == "/say" and len(parts) >= 2:
@@ -235,7 +257,6 @@ async def handle_command(pool, http: aiohttp.ClientSession, chat_id: int, user: 
                         await conn.execute("UPDATE users SET muted_until = $2 WHERE tg_id = $1", target, now + 3600)
                 await conn.execute("INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, $3, $4, $5)", uid, target, action, f"bot min={minutes} {sync}", now)
             await send_message(http, chat_id, f"Модерация {action} -> {target} ({sync})")
-            return
 
 
 async def handle_callback(pool, http: aiohttp.ClientSession, cq: dict) -> None:
@@ -250,10 +271,9 @@ async def handle_callback(pool, http: aiohttp.ClientSession, cq: dict) -> None:
         await answer_callback(http, cq_id, f"+25 XP (всего {info['xp']})")
         await send_message(http, chat_id, f"XP: <b>{info['xp']}</b> · Теги: {', '.join(info['tags']) or '—'}")
         return
-    if data == "act:login":
-        code = await db.create_login_code(pool, uid, ttl_sec=600)
-        await answer_callback(http, cq_id, "Код создан")
-        await send_message(http, chat_id, f"Код входа: <code>{code}</code>")
+    if data == "act:top":
+        await answer_callback(http, cq_id, "Обновляю топы")
+        await handle_command(pool, http, chat_id, from_user, "/top")
         return
 
     if data.startswith(("trade_ok:", "trade_no:")):
@@ -295,7 +315,7 @@ async def dispatch_trades_loop(pool, http: aiohttp.ClientSession) -> None:
                     {"text": "✅ Принять", "callback_data": f"trade_ok:{tr['id']}"},
                     {"text": "❌ Отклонить", "callback_data": f"trade_no:{tr['id']}"},
                 ]]}
-                res = await send_message(http, tr["to_tg_id"], f"Тебе предлагают подарок <b>{tr['gift_key']}</b> от <code>{tr['from_tg_id']}</code>.", kb)
+                res = await send_message(http, tr["to_tg_id"], f"Подарок <b>{tr['gift_key']}</b> от <code>{tr['from_tg_id']}</code>.", kb)
                 if res.get("ok"):
                     async with pool.acquire() as conn:
                         await conn.execute("UPDATE trades SET tg_message_sent = TRUE WHERE id = $1", tr["id"])
