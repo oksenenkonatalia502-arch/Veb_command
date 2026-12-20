@@ -1,11 +1,10 @@
-import hmac
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import time
-import urllib.parse
-from typing import Any
+from urllib.parse import parse_qsl
 import asyncpg
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -15,175 +14,235 @@ ADMIN_IDS = {
     for x in os.getenv("ADMIN_IDS", "").split(",")
     if x.strip().isdigit()
 }
-MOD_CHAT_ID = int(os.getenv("MOD_CHAT_ID", "0") or "0")
 
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS users (
-    tg_id BIGINT PRIMARY KEY,
-    username TEXT NOT NULL DEFAULT '',
-    first_name TEXT NOT NULL DEFAULT '',
-    xp INTEGER NOT NULL DEFAULT 0,
-    active_tag TEXT NOT NULL DEFAULT '',
-    tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-    muted_until BIGINT NOT NULL DEFAULT 0,
-    banned BOOLEAN NOT NULL DEFAULT FALSE,
-    warns INTEGER NOT NULL DEFAULT 0,
-    consent_metrics BOOLEAN NOT NULL DEFAULT TRUE,
-    consent_notify BOOLEAN NOT NULL DEFAULT TRUE,
-    consent_show_tag BOOLEAN NOT NULL DEFAULT TRUE,
-    updated_at BIGINT NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS login_tokens (
-    code TEXT PRIMARY KEY,
-    tg_id BIGINT NOT NULL,
-    expires_at BIGINT NOT NULL,
-    used BOOLEAN NOT NULL DEFAULT FALSE
-);
-
-CREATE TABLE IF NOT EXISTS gifts (
-    id TEXT PRIMARY KEY,
-    gift_key TEXT NOT NULL,
-    owner_tg_id BIGINT NOT NULL,
-    locked BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at BIGINT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS trades (
-    id TEXT PRIMARY KEY,
-    gift_id TEXT NOT NULL,
-    gift_key TEXT NOT NULL,
-    from_tg_id BIGINT NOT NULL,
-    to_tg_id BIGINT NOT NULL,
-    status TEXT NOT NULL,
-    tg_message_sent BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at BIGINT NOT NULL,
-    updated_at BIGINT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS global_messages (
-    id BIGSERIAL PRIMARY KEY,
-    sender_tg_id BIGINT NOT NULL DEFAULT 0,
-    sender_name TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'web',
-    text TEXT NOT NULL,
-    created_at BIGINT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS mod_logs (
-    id BIGSERIAL PRIMARY KEY,
-    actor_tg_id BIGINT NOT NULL,
-    target_tg_id BIGINT NOT NULL DEFAULT 0,
-    action TEXT NOT NULL,
-    detail TEXT NOT NULL DEFAULT '',
-    created_at BIGINT NOT NULL
-);
-"""
-
-MIGRATIONS_SQL = [
-    "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_metrics BOOLEAN NOT NULL DEFAULT TRUE",
-    "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_notify BOOLEAN NOT NULL DEFAULT TRUE",
-    "ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_show_tag BOOLEAN NOT NULL DEFAULT TRUE",
+TAG_MILESTONES = [
+    (50, "ACTIVE"),
+    (150, "PRO"),
+    (300, "LEGEND"),
 ]
 
 
-def verify_init_data(init_data: str, max_age_sec: int = 86400) -> dict[str, Any] | None:
+def is_admin(tg_id: int) -> bool:
+    return int(tg_id or 0) in ADMIN_IDS
+
+
+def verify_init_data(init_data: str) -> dict | None:
     if not init_data or not BOT_TOKEN:
         return None
-    parsed = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
-    received_hash = parsed.pop("hash", "")
+    pairs = dict(parse_qsl(init_data, keep_blank_values=True))
+    received_hash = pairs.pop("hash", "")
     if not received_hash:
         return None
-    auth_date = int(parsed.get("auth_date", "0") or "0")
-    if auth_date <= 0 or (int(time.time()) - auth_date) > max_age_sec:
-        return None
-    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
     secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
-    calc_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(calc_hash, received_hash):
+    computed_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(computed_hash, received_hash):
         return None
-    user_raw = parsed.get("user", "")
-    user_obj = json.loads(user_raw) if user_raw else {}
-    return {"raw": parsed, "user": user_obj, "auth_date": auth_date}
+    auth_date = int(pairs.get("auth_date") or "0")
+    if auth_date and int(time.time()) - auth_date > 86400:
+        return None
+    user_raw = pairs.get("user")
+    user = json.loads(user_raw) if user_raw else {}
+    return {"user": user, "auth_date": auth_date}
 
 
-def is_admin(tg_id: int) -> bool:
-    return tg_id in ADMIN_IDS
+async def _init_conn(conn: asyncpg.Connection) -> None:
+    await conn.execute("SET TIME ZONE 'UTC'")
 
 
 async def create_pool() -> asyncpg.Pool:
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL is not set")
-    return await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=8)
+    ssl_mode = "require" if ("sslmode=require" in DATABASE_URL or "render.com" in DATABASE_URL or "neon.tech" in DATABASE_URL or "supabase" in DATABASE_URL) else None
+    return await asyncpg.create_pool(
+        dsn=DATABASE_URL,
+        min_size=1,
+        max_size=10,
+        statement_cache_size=0,
+        init=_init_conn,
+        ssl=ssl_mode,
+    )
 
 
 async def init_schema(pool: asyncpg.Pool) -> None:
     async with pool.acquire() as conn:
-        await conn.execute(SCHEMA_SQL)
-        for sql in MIGRATIONS_SQL:
-            await conn.execute(sql)
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                tg_id BIGINT PRIMARY KEY,
+                username TEXT NOT NULL DEFAULT '',
+                xp INTEGER NOT NULL DEFAULT 0,
+                active_tag TEXT NOT NULL DEFAULT '',
+                tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+                warns INTEGER NOT NULL DEFAULT 0,
+                banned BOOLEAN NOT NULL DEFAULT FALSE,
+                muted_until BIGINT NOT NULL DEFAULT 0,
+                consent_metrics BOOLEAN NOT NULL DEFAULT TRUE,
+                consent_notify BOOLEAN NOT NULL DEFAULT TRUE,
+                consent_show_tag BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS gifts (
+                id TEXT PRIMARY KEY,
+                gift_key TEXT NOT NULL,
+                owner_tg_id BIGINT NOT NULL,
+                locked BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at BIGINT NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS trades (
+                id TEXT PRIMARY KEY,
+                gift_id TEXT NOT NULL,
+                gift_key TEXT NOT NULL,
+                from_tg_id BIGINT NOT NULL,
+                to_tg_id BIGINT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                tg_message_sent BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at BIGINT NOT NULL DEFAULT 0,
+                updated_at BIGINT NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS global_messages (
+                id BIGSERIAL PRIMARY KEY,
+                sender_tg_id BIGINT NOT NULL DEFAULT 0,
+                sender_name TEXT NOT NULL DEFAULT 'Guest',
+                source TEXT NOT NULL DEFAULT 'web',
+                text TEXT NOT NULL,
+                created_at BIGINT NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS mod_logs (
+                id BIGSERIAL PRIMARY KEY,
+                actor_tg_id BIGINT NOT NULL,
+                target_tg_id BIGINT NOT NULL,
+                action TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                created_at BIGINT NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS xp_events (
+                id BIGSERIAL PRIMARY KEY,
+                tg_id BIGINT NOT NULL,
+                delta INTEGER NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at BIGINT NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS login_codes (
+                code TEXT PRIMARY KEY,
+                tg_id BIGINT NOT NULL,
+                expires_at BIGINT NOT NULL,
+                used BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at BIGINT NOT NULL DEFAULT 0
+            );
+            """
+        )
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_metrics BOOLEAN NOT NULL DEFAULT TRUE;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_notify BOOLEAN NOT NULL DEFAULT TRUE;")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_show_tag BOOLEAN NOT NULL DEFAULT TRUE;")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_gifts_owner ON gifts (owner_tg_id);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status, tg_message_sent);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_global_msg_created ON global_messages (created_at DESC);")
+        await conn.execute("CREATE INDEX IF NOT EXISTS idx_xp_events_user_time ON xp_events (tg_id, created_at DESC);")
 
 
-async def ensure_user(pool: asyncpg.Pool, tg_id: int, username: str = "", first_name: str = "") -> dict[str, Any]:
+def _parse_tags(val) -> list[str]:
+    if isinstance(val, list):
+        return [str(x) for x in val]
+    if isinstance(val, str) and val:
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, list):
+                return [str(x) for x in parsed]
+        except Exception:
+            pass
+    return []
+
+
+async def ensure_user(pool: asyncpg.Pool, tg_id: int, username: str = "") -> dict:
     now = int(time.time())
+    clean_user = (username or "").lstrip("@").strip()[:32]
     async with pool.acquire() as conn:
         row = await conn.fetchrow("SELECT * FROM users WHERE tg_id = $1", tg_id)
         if not row:
-            await conn.execute(
+            row = await conn.fetchrow(
                 """
-                INSERT INTO users (tg_id, username, first_name, xp, active_tag, tags_json, updated_at)
-                VALUES ($1, $2, $3, 0, '', '[]'::jsonb, $4)
+                INSERT INTO users (tg_id, username, created_at, updated_at)
+                VALUES ($1, $2, $3, $3)
+                ON CONFLICT (tg_id) DO UPDATE SET updated_at = EXCLUDED.updated_at
+                RETURNING *
                 """,
-                tg_id, username, first_name, now,
+                tg_id, clean_user, now,
             )
-            row = await conn.fetchrow("SELECT * FROM users WHERE tg_id = $1", tg_id)
-        elif username or first_name:
-            await conn.execute(
-                """
-                UPDATE users
-                SET username = COALESCE(NULLIF($2, ''), username),
-                    first_name = COALESCE(NULLIF($3, ''), first_name),
-                    updated_at = $4
-                WHERE tg_id = $1
-                """,
-                tg_id, username, first_name, now,
+        elif clean_user and row["username"] != clean_user:
+            row = await conn.fetchrow(
+                "UPDATE users SET username = $2, updated_at = $3 WHERE tg_id = $1 RETURNING *",
+                tg_id, clean_user, now,
             )
-            row = await conn.fetchrow("SELECT * FROM users WHERE tg_id = $1", tg_id)
-        data = dict(row)
-        tags = data.get("tags_json")
-        if isinstance(tags, str):
-            tags = json.loads(tags)
-        data["tags"] = list(tags or [])
-        return data
+    d = dict(row)
+    d["tags"] = _parse_tags(d.get("tags"))
+    return d
 
 
-async def create_login_code(pool: asyncpg.Pool, tg_id: int, ttl_sec: int = 600) -> str:
+async def award_participation(pool: asyncpg.Pool, tg_id: int, xp_gain: int = 25, reason: str = "participate") -> dict:
+    now = int(time.time())
     await ensure_user(pool, tg_id)
-    now = int(time.time())
-    code = secrets.token_urlsafe(6).replace("-", "").replace("_", "")[:8].upper()
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO login_tokens (code, tg_id, expires_at, used) VALUES ($1, $2, $3, FALSE)",
-            code, tg_id, now + ttl_sec,
-        )
-    return code
-
-
-async def consume_login_code(pool: asyncpg.Pool, code: str) -> int | None:
-    clean = code.strip().upper()
-    if not clean:
-        return None
-    now = int(time.time())
     async with pool.acquire() as conn:
         async with conn.transaction():
-            row = await conn.fetchrow(
-                "SELECT * FROM login_tokens WHERE code = $1 FOR UPDATE",
-                clean,
+            row = await conn.fetchrow("SELECT xp, tags, active_tag FROM users WHERE tg_id = $1 FOR UPDATE", tg_id)
+            new_xp = int(row["xp"] or 0) + int(xp_gain)
+            tags = _parse_tags(row["tags"])
+            unlocked = []
+            for req_xp, tag in TAG_MILESTONES:
+                if new_xp >= req_xp and tag not in tags:
+                    tags.append(tag)
+                    unlocked.append(tag)
+            active_tag = row["active_tag"] or (tags[-1] if tags else "")
+            await conn.execute(
+                "UPDATE users SET xp = $2, tags = $3::jsonb, active_tag = $4, updated_at = $5 WHERE tg_id = $1",
+                tg_id, new_xp, json.dumps(tags), active_tag, now,
             )
-            if not row or row["used"] or row["expires_at"] < now:
-                return None
-            await conn.execute("UPDATE login_tokens SET used = TRUE WHERE code = $1", clean)
-            return int(row["tg_id"])
+            await conn.execute(
+                "INSERT INTO xp_events (tg_id, delta, reason, created_at) VALUES ($1, $2, $3, $4)",
+                tg_id, int(xp_gain), reason[:64], now,
+            )
+    return {"xp": new_xp, "tags": tags, "active_tag": active_tag, "unlocked": unlocked}
+
+
+async def equip_tag(pool: asyncpg.Pool, tg_id: int, tag: str) -> tuple[bool, str]:
+    clean = (tag or "").strip().upper()[:16]
+    user = await ensure_user(pool, tg_id)
+    if not clean:
+        async with pool.acquire() as conn:
+            await conn.execute("UPDATE users SET active_tag = '' WHERE tg_id = $1", tg_id)
+        return True, "Тег снят"
+    if clean not in user["tags"] and not is_admin(tg_id):
+        return False, f"Тег {clean} ещё не открыт"
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE users SET active_tag = $2 WHERE tg_id = $1", tg_id, clean)
+    return True, f"Активирован тег [{clean}]"
+
+
+async def grant_tag(pool: asyncpg.Pool, actor_id: int, target_id: int, tag: str, equip: bool = True) -> dict:
+    clean = (tag or "").strip().upper()[:16]
+    now = int(time.time())
+    user = await ensure_user(pool, target_id)
+    tags = list(user["tags"])
+    if clean and clean not in tags:
+        tags.append(clean)
+    active = clean if (equip and clean) else user["active_tag"]
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE users SET tags = $2::jsonb, active_tag = $3, updated_at = $4 WHERE tg_id = $1",
+            target_id, json.dumps(tags), active, now,
+        )
+        await conn.execute(
+            "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, 'grant_tag', $3, $4)",
+            actor_id, target_id, clean, now,
+        )
+    return {"target_tg_id": target_id, "tags": tags, "active_tag": active}
 
 
 async def update_consents(
@@ -192,194 +251,147 @@ async def update_consents(
     consent_metrics: bool,
     consent_notify: bool,
     consent_show_tag: bool,
-) -> dict[str, bool]:
-    await ensure_user(pool, tg_id)
+) -> dict:
     now = int(time.time())
+    await ensure_user(pool, tg_id)
     async with pool.acquire() as conn:
-        await conn.execute(
+        row = await conn.fetchrow(
             """
             UPDATE users
-            SET consent_metrics = $2,
-                consent_notify = $3,
-                consent_show_tag = $4,
-                updated_at = $5
+            SET consent_metrics = $2, consent_notify = $3, consent_show_tag = $4, updated_at = $5
             WHERE tg_id = $1
+            RETURNING consent_metrics, consent_notify, consent_show_tag
             """,
             tg_id, bool(consent_metrics), bool(consent_notify), bool(consent_show_tag), now,
         )
+    return dict(row)
+
+
+async def create_login_code(pool: asyncpg.Pool, tg_id: int, ttl_sec: int = 600) -> str:
+    now = int(time.time())
+    await ensure_user(pool, tg_id)
+    code = secrets.token_hex(3).upper()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO login_codes (code, tg_id, expires_at, used, created_at) VALUES ($1, $2, $3, FALSE, $4)",
+            code, tg_id, now + ttl_sec, now,
+        )
+    return code
+
+
+async def consume_login_code(pool: asyncpg.Pool, code: str) -> int:
+    clean = (code or "").strip().upper()
+    if not clean:
+        return 0
+    now = int(time.time())
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT code, tg_id, expires_at, used FROM login_codes WHERE code = $1 FOR UPDATE",
+                clean,
+            )
+            if not row or row["used"] or int(row["expires_at"]) < now:
+                return 0
+            await conn.execute("UPDATE login_codes SET used = TRUE WHERE code = $1", clean)
+            return int(row["tg_id"])
+
+
+async def get_user_summary(pool: asyncpg.Pool, tg_id: int, days: int = 30) -> dict:
+    days = max(1, min(90, int(days or 30)))
+    now = int(time.time())
+    since = now - days * 86400
+    user = await ensure_user(pool, tg_id)
+    allow_metrics = bool(user.get("consent_metrics", True))
+
+    async with pool.acquire() as conn:
+        gifts_total = await conn.fetchval("SELECT COUNT(*) FROM gifts WHERE owner_tg_id = $1", tg_id) or 0
+        gifts_locked = await conn.fetchval("SELECT COUNT(*) FROM gifts WHERE owner_tg_id = $1 AND locked = TRUE", tg_id) or 0
+        trades_done = await conn.fetchval(
+            "SELECT COUNT(*) FROM trades WHERE (from_tg_id = $1 OR to_tg_id = $1) AND status = 'accepted'",
+            tg_id,
+        ) or 0
+
+        if allow_metrics:
+            msgs_30d = await conn.fetchval(
+                "SELECT COUNT(*) FROM global_messages WHERE sender_tg_id = $1 AND created_at >= $2",
+                tg_id, since,
+            ) or 0
+            mod_events = await conn.fetchval(
+                "SELECT COUNT(*) FROM mod_logs WHERE target_tg_id = $1 AND created_at >= $2",
+                tg_id, since,
+            ) or 0
+            xp_30d = await conn.fetchval(
+                "SELECT COALESCE(SUM(delta), 0) FROM xp_events WHERE tg_id = $1 AND created_at >= $2",
+                tg_id, since,
+            ) or 0
+            rows = await conn.fetch(
+                """
+                SELECT ((created_at - $2) / 86400)::int AS bucket, COUNT(*)::int AS cnt
+                FROM global_messages
+                WHERE sender_tg_id = $1 AND created_at >= $2
+                GROUP BY bucket
+                ORDER BY bucket
+                """,
+                tg_id, since,
+            )
+            buckets = {int(r["bucket"]): int(r["cnt"]) for r in rows}
+            daily_series = [{"day": i, "count": buckets.get(i, 0)} for i in range(days)]
+        else:
+            msgs_30d = None
+            mod_events = 0
+            xp_30d = None
+            daily_series = []
+
+    xp = int(user["xp"] or 0)
+    next_milestone = None
+    prev_target = 0
+    for target, tag in TAG_MILESTONES:
+        if xp < target:
+            span = max(1, target - prev_target)
+            pct = max(0, min(100, int(((xp - prev_target) / span) * 100)))
+            next_milestone = {"tag": tag, "target_xp": target, "pct": pct}
+            break
+        prev_target = target
+    if not next_milestone:
+        next_milestone = {"tag": "MAX", "target_xp": TAG_MILESTONES[-1][0], "pct": 100}
+
     return {
-        "consent_metrics": bool(consent_metrics),
-        "consent_notify": bool(consent_notify),
-        "consent_show_tag": bool(consent_show_tag),
+        "days": days,
+        "xp": xp,
+        "active_tag": user["active_tag"],
+        "tags": user["tags"],
+        "warns": int(user["warns"] or 0),
+        "banned": bool(user["banned"]),
+        "muted_until": int(user["muted_until"] or 0),
+        "consents": {
+            "metrics": allow_metrics,
+            "notify": bool(user.get("consent_notify", True)),
+            "show_tag": bool(user.get("consent_show_tag", True)),
+        },
+        "metrics_30d": {
+            "messages": msgs_30d,
+            "xp_gained": xp_30d,
+            "trades_completed": int(trades_done),
+            "gifts_total": int(gifts_total),
+            "gifts_locked": int(gifts_locked),
+            "mod_events": int(mod_events),
+        },
+        "next_milestone": next_milestone,
+        "daily_series": daily_series,
     }
 
 
-async def award_participation(pool: asyncpg.Pool, tg_id: int, xp_gain: int = 25, reason: str = "activity") -> dict[str, Any]:
-    await ensure_user(pool, tg_id)
-    now = int(time.time())
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            "UPDATE users SET xp = xp + $2, updated_at = $3 WHERE tg_id = $1 RETURNING *",
-            tg_id, xp_gain, now,
-        )
-        tags = row["tags_json"]
-        if isinstance(tags, str):
-            tags = json.loads(tags)
-        tags_list = list(tags or [])
-        unlocked: list[str] = []
-        milestones = [
-            (50, "ACTIVE"),
-            (150, "DROPPER"),
-            (300, "LEGEND"),
-        ]
-        for threshold, tag in milestones:
-            if row["xp"] >= threshold and tag not in tags_list:
-                tags_list.append(tag)
-                unlocked.append(tag)
-        active_tag = row["active_tag"]
-        if unlocked and not active_tag:
-            active_tag = unlocked[-1]
-        await conn.execute(
-            "UPDATE users SET tags_json = $2::jsonb, active_tag = $3 WHERE tg_id = $1",
-            tg_id, json.dumps(tags_list), active_tag,
-        )
-        if row["consent_metrics"]:
-            await conn.execute(
-                "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, 'xp', $3, $4)",
-                tg_id, tg_id, f"+{xp_gain} ({reason}) unlocked={unlocked}", now,
-            )
-    return {"xp": row["xp"], "tags": tags_list, "active_tag": active_tag, "unlocked": unlocked}
-
-
-async def grant_tag(pool: asyncpg.Pool, actor_tg_id: int, target_tg_id: int, tag: str, equip: bool = True) -> dict[str, Any]:
-    clean_tag = tag.strip().upper()[:24]
-    await ensure_user(pool, target_tg_id)
-    now = int(time.time())
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT tags_json, active_tag FROM users WHERE tg_id = $1", target_tg_id)
-        tags = row["tags_json"]
-        if isinstance(tags, str):
-            tags = json.loads(tags)
-        tags_list = list(tags or [])
-        if clean_tag and clean_tag not in tags_list:
-            tags_list.append(clean_tag)
-        active_tag = clean_tag if (equip and clean_tag) else (row["active_tag"] or "")
-        await conn.execute(
-            "UPDATE users SET tags_json = $2::jsonb, active_tag = $3, updated_at = $4 WHERE tg_id = $1",
-            target_tg_id, json.dumps(tags_list), active_tag, now,
-        )
-        await conn.execute(
-            "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, 'tag_grant', $3, $4)",
-            actor_tg_id, target_tg_id, clean_tag, now,
-        )
-    return {"tags": tags_list, "active_tag": active_tag}
-
-
-async def equip_tag(pool: asyncpg.Pool, tg_id: int, tag: str) -> tuple[bool, str]:
-    clean_tag = tag.strip().upper()[:24]
-    user = await ensure_user(pool, tg_id)
-    if clean_tag and clean_tag not in user["tags"]:
-        return False, f"Тег {clean_tag} ещё не открыт"
-    async with pool.acquire() as conn:
-        await conn.execute("UPDATE users SET active_tag = $2 WHERE tg_id = $1", tg_id, clean_tag)
-    return True, f"Активный тег: {clean_tag or 'нет'}"
-
-
-async def get_stats(pool: asyncpg.Pool) -> dict[str, int]:
+async def get_stats(pool: asyncpg.Pool) -> dict:
     async with pool.acquire() as conn:
         users = await conn.fetchval("SELECT COUNT(*) FROM users") or 0
         gifts = await conn.fetchval("SELECT COUNT(*) FROM gifts") or 0
         trades_total = await conn.fetchval("SELECT COUNT(*) FROM trades") or 0
         trades_pending = await conn.fetchval("SELECT COUNT(*) FROM trades WHERE status = 'pending'") or 0
         messages = await conn.fetchval("SELECT COUNT(*) FROM global_messages") or 0
-        mod_actions = await conn.fetchval("SELECT COUNT(*) FROM mod_logs") or 0
     return {
         "users": int(users),
         "gifts": int(gifts),
         "trades_total": int(trades_total),
         "trades_pending": int(trades_pending),
         "messages": int(messages),
-        "mod_actions": int(mod_actions),
-    }
-
-
-async def get_user_summary(pool: asyncpg.Pool, tg_id: int, days: int = 30) -> dict[str, Any]:
-    user = await ensure_user(pool, tg_id)
-    clamped_days = max(1, min(90, int(days)))
-    now = int(time.time())
-    since = now - clamped_days * 86400
-    day_start = (now // 86400) * 86400 - (clamped_days - 1) * 86400
-
-    async with pool.acquire() as conn:
-        msgs_30d = await conn.fetchval(
-            "SELECT COUNT(*) FROM global_messages WHERE sender_tg_id = $1 AND created_at >= $2",
-            tg_id, since,
-        ) or 0
-        trades_sent_30d = await conn.fetchval(
-            "SELECT COUNT(*) FROM trades WHERE from_tg_id = $1 AND created_at >= $2",
-            tg_id, since,
-        ) or 0
-        trades_recv_30d = await conn.fetchval(
-            "SELECT COUNT(*) FROM trades WHERE to_tg_id = $1 AND created_at >= $2",
-            tg_id, since,
-        ) or 0
-        trades_done_30d = await conn.fetchval(
-            "SELECT COUNT(*) FROM trades WHERE (from_tg_id = $1 OR to_tg_id = $1) AND status = 'completed' AND updated_at >= $2",
-            tg_id, since,
-        ) or 0
-        gifts_total = await conn.fetchval("SELECT COUNT(*) FROM gifts WHERE owner_tg_id = $1", tg_id) or 0
-        gifts_locked = await conn.fetchval("SELECT COUNT(*) FROM gifts WHERE owner_tg_id = $1 AND locked = TRUE", tg_id) or 0
-        logs_rows = await conn.fetch(
-            "SELECT id, action, detail, created_at FROM mod_logs WHERE target_tg_id = $1 AND created_at >= $2 ORDER BY id DESC LIMIT 12",
-            tg_id, since,
-        )
-        daily_rows = await conn.fetch(
-            """
-            SELECT ((created_at / 86400) * 86400) AS bucket, COUNT(*) AS cnt
-            FROM global_messages
-            WHERE sender_tg_id = $1 AND created_at >= $2
-            GROUP BY bucket
-            """,
-            tg_id, day_start,
-        )
-
-    bucket_map = {int(r["bucket"]): int(r["cnt"]) for r in daily_rows}
-    series = []
-    for i in range(clamped_days):
-        b = day_start + i * 86400
-        series.append({"ts": b, "count": bucket_map.get(b, 0)})
-
-    xp = int(user["xp"])
-    milestones = [(50, "ACTIVE"), (150, "DROPPER"), (300, "LEGEND")]
-    next_milestone = None
-    for threshold, name in milestones:
-        if xp < threshold:
-            next_milestone = {"tag": name, "target_xp": threshold, "pct": min(100, int(xp * 100 / threshold))}
-            break
-    if not next_milestone:
-        next_milestone = {"tag": "MAX", "target_xp": 300, "pct": 100}
-
-    return {
-        "days": clamped_days,
-        "consent_metrics": bool(user["consent_metrics"]),
-        "consent_notify": bool(user["consent_notify"]),
-        "consent_show_tag": bool(user["consent_show_tag"]),
-        "xp": xp,
-        "tags": user["tags"],
-        "active_tag": user["active_tag"],
-        "warns": int(user["warns"]),
-        "banned": bool(user["banned"]),
-        "muted_until": int(user["muted_until"]),
-        "next_milestone": next_milestone,
-        "metrics_30d": {
-            "messages": int(msgs_30d) if user["consent_metrics"] else None,
-            "trades_sent": int(trades_sent_30d),
-            "trades_received": int(trades_recv_30d),
-            "trades_completed": int(trades_done_30d),
-            "gifts_total": int(gifts_total),
-            "gifts_locked": int(gifts_locked),
-            "mod_events": len(logs_rows),
-        },
-        "daily_series": series if user["consent_metrics"] else [],
-        "recent_logs": [dict(r) for r in logs_rows] if user["consent_metrics"] else [],
     }
