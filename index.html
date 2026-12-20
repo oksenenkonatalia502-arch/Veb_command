@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>PulseDrop v6.3 — Кабинет и командная строка</title>
+  <title>PulseDrop v6.4 — Mini App & Admin Gate</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -14,7 +14,7 @@
         <div class="brand-mark">PD</div>
         <div>
           <div class="brand-title">Pulse<span>Drop</span></div>
-          <div class="brand-sub">v6.3 · Понятный UI + CLI</div>
+          <div class="brand-sub">v6.4 · Mini App UI</div>
         </div>
       </div>
 
@@ -45,6 +45,10 @@
         <button class="nav-item" data-tab="cli" type="button">
           <span class="nav-ico">&gt;_</span>
           <span>Командная строка</span>
+        </button>
+        <button id="nav-admin" class="nav-item hidden" data-tab="admin" type="button">
+          <span class="nav-ico">⛨</span>
+          <span>Админ-панель</span>
         </button>
       </nav>
 
@@ -80,16 +84,16 @@
         <section id="web-login-card" class="panel-card auth-strip">
           <div class="auth-copy">
             <strong>Быстрое подключение</strong>
-            <span class="muted">1) Введи ID для просмотра · 2) Код из <code>/login</code> в боте для сессии согласий · 3) Mini App для трейдов и админки.</span>
+            <span class="muted">1) ID для просмотра · 2) Код <code>/login</code> для сессии · 3) Mini App для трейдов и админки.</span>
           </div>
           <div class="auth-forms">
             <form id="id-login-form" class="inline-form">
               <input id="web-tg-id" type="number" placeholder="Telegram ID" required />
-              <button class="btn-ghost" type="submit">Подключить ID</button>
+              <button class="btn-ghost" type="submit">ID</button>
             </form>
             <form id="code-login-form" class="inline-form">
               <input id="bot-login-code" type="text" maxlength="16" placeholder="Код /login" required />
-              <button class="btn-primary" type="submit">Войти по коду</button>
+              <button class="btn-primary" type="submit">Войти</button>
             </form>
           </div>
         </section>
@@ -97,14 +101,14 @@
         <section class="panel-card quick-cli-card">
           <div class="quick-cli-head">
             <strong>Командная строка</strong>
-            <span id="cli-mode-hint" class="muted">Локальные команды работают везде · серверные в TMA</span>
+            <span id="cli-mode-hint" class="muted">Локальные везде · серверные в TMA</span>
           </div>
           <form id="dock-cli-form" class="cli-bar compact">
             <span class="cli-prompt">pd&gt;</span>
-            <input id="dock-cli-input" type="text" placeholder="connect 123456 | code ABC123 | tab gifts | theme | help" />
-            <button class="btn-primary" type="submit">Выполнить</button>
+            <input id="dock-cli-input" type="text" placeholder="connect 123456 | code ABC123 | tab admin | theme | help" />
+            <button class="btn-primary" type="submit">Run</button>
           </form>
-          <div id="dock-cli-last" class="dock-last">Готово. Напиши <code>help</code> или выбери команду во вкладке «Командная строка».</div>
+          <div id="dock-cli-last" class="dock-last">Готово. Напиши <code>help</code>.</div>
         </section>
 
         <section id="tab-cabinet" class="tab-view active">
@@ -120,7 +124,6 @@
                 <div class="metric-cell"><span>Подарков (lock)</span><strong id="m-gifts">0 (0)</strong></div>
                 <div class="metric-cell"><span>Варны / Логи</span><strong id="m-warns">0 / 0</strong></div>
               </div>
-
               <div class="xp-block">
                 <div class="xp-head">
                   <span id="xp-next-label" class="muted">Следующий тег: —</span>
@@ -128,7 +131,6 @@
                 </div>
                 <div class="progress-track"><div id="xp-fill" class="progress-fill" style="width:0%"></div></div>
               </div>
-
               <div class="chart-block">
                 <div class="chart-head">
                   <span class="muted">Активность в глобал-чате по дням</span>
@@ -143,28 +145,18 @@
                 <h2>Доступы и согласия</h2>
                 <button id="btn-logout" class="btn-ghost sm" type="button">Выйти</button>
               </div>
-              <p class="muted">Включай только то, что разрешаешь хранить и показывать серверу.</p>
               <div class="toggle-stack">
                 <label class="toggle-card">
                   <input id="c-metrics" type="checkbox" checked />
-                  <div>
-                    <strong>Метрики и логи 30д</strong>
-                    <span>Счётчики, график и журнал активности</span>
-                  </div>
+                  <div><strong>Метрики и логи 30д</strong><span>Счётчики и график</span></div>
                 </label>
                 <label class="toggle-card">
                   <input id="c-notify" type="checkbox" checked />
-                  <div>
-                    <strong>Уведомления в боте</strong>
-                    <span>Запросы и статусы трейдов</span>
-                  </div>
+                  <div><strong>Уведомления в боте</strong><span>Статусы трейдов</span></div>
                 </label>
                 <label class="toggle-card">
                   <input id="c-tag" type="checkbox" checked />
-                  <div>
-                    <strong>Тег в глобал-чате</strong>
-                    <span>Отображение активного бейджа</span>
-                  </div>
+                  <div><strong>Тег в глобал-чате</strong><span>Активный бейдж</span></div>
                 </label>
               </div>
               <div class="card-footer-row">
@@ -177,18 +169,11 @@
 
         <section id="tab-gifts" class="tab-view">
           <div class="panel-card">
-            <div class="card-header">
-              <h2>Теги за участие</h2>
-              <span class="muted">Авто-открытие: 50 / 150 / 300 XP</span>
-            </div>
+            <div class="card-header"><h2>Теги за участие</h2><span class="muted">50 / 150 / 300 XP</span></div>
             <div id="tags-bar" class="tags-row"></div>
           </div>
-
           <div class="panel-card">
-            <div class="card-header">
-              <h2>Инвентарь подарков</h2>
-              <span class="muted">Выбери свободный подарок в Mini App</span>
-            </div>
+            <div class="card-header"><h2>Инвентарь подарков</h2><span class="muted">Выбор в Mini App</span></div>
             <div id="gifts-grid" class="gifts-grid"></div>
             <div class="trade-row">
               <input id="recipient-id" type="number" placeholder="Telegram ID получателя" />
@@ -200,13 +185,10 @@
 
         <section id="tab-global" class="tab-view">
           <div class="panel-card">
-            <div class="card-header">
-              <h2>Глобал-чат</h2>
-              <span class="muted">Автообновление каждые 5 сек</span>
-            </div>
+            <div class="card-header"><h2>Глобал-чат</h2><span class="muted">Автообновление 5с</span></div>
             <div id="global-log" class="chat-feed"></div>
             <form id="global-form" class="composer">
-              <input id="global-input" type="text" maxlength="400" placeholder="Написать сообщение (+15 XP в TMA)..." required />
+              <input id="global-input" type="text" maxlength="400" placeholder="Написать сообщение..." required />
               <button class="btn-primary" type="submit">Отправить</button>
             </form>
           </div>
@@ -214,10 +196,7 @@
 
         <section id="tab-cli" class="tab-view">
           <div class="panel-card">
-            <div class="card-header">
-              <h2>Pulse CLI — полное окно</h2>
-              <span id="tma-pill" class="pill warn">TMA для действий</span>
-            </div>
+            <div class="card-header"><h2>Pulse CLI</h2><span id="tma-pill" class="pill warn">TMA для действий</span></div>
             <div class="quick-cmds">
               <button class="btn-ghost sm quick" data-cmd="help" type="button">help</button>
               <button class="btn-ghost sm quick" data-cmd="status" type="button">status</button>
@@ -231,10 +210,61 @@
             <div id="cli-out" class="cli-screen"></div>
             <form id="cli-form" class="cli-bar">
               <span class="cli-prompt">pulsedrop&gt;</span>
-              <input id="cli-input" type="text" placeholder="connect <id> | code <CODE> | tab <cabinet|gifts|global|cli> | participate | tag ACTIVE | grant gift_crown" />
+              <input id="cli-input" type="text" placeholder="connect <id> | tab admin | participate | grant gift_crown" />
               <button class="btn-primary" type="submit">Run</button>
             </form>
           </div>
+        </section>
+
+        <section id="tab-admin" class="tab-view">
+          <div class="panel-card">
+            <div class="card-header">
+              <h2>Админ-gate (3 проверки)</h2>
+              <button id="btn-gate-check" class="btn-ghost sm" type="button">Проверить gate</button>
+            </div>
+            <div class="metrics-grid">
+              <div class="metric-cell"><span>1. TG ID + HMAC</span><strong id="gate-tg">—</strong></div>
+              <div class="metric-cell"><span>2. IP проверка</span><strong id="gate-ip">—</strong></div>
+              <div class="metric-cell"><span>3. FP (опц.)</span><strong id="gate-fp">—</strong></div>
+              <div class="metric-cell"><span>Итог</span><strong id="gate-verdict">—</strong></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel-card">
+              <h2>Модерация участника</h2>
+              <div class="admin-form">
+                <input id="mod-target-id" type="number" placeholder="Target Telegram ID" />
+                <input id="mod-minutes" type="number" value="15" placeholder="Минуты mute" />
+                <div class="quick-cmds">
+                  <button class="btn-ghost sm mod-btn" data-action="warn" type="button">Warn</button>
+                  <button class="btn-ghost sm mod-btn" data-action="mute" type="button">Mute</button>
+                  <button class="btn-ghost sm mod-btn" data-action="unmute" type="button">Unmute</button>
+                  <button class="btn-ghost sm mod-btn" data-action="kick" type="button">Kick</button>
+                  <button class="btn-primary sm mod-btn" data-action="ban" type="button">Ban</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <h2>Выдача подарка и тега</h2>
+              <div class="admin-form">
+                <input id="grant-target-id" type="number" placeholder="Target Telegram ID" />
+                <select id="grant-gift-key" class="select-inp">
+                  <option value="gift_crown">Корона Pulse (gift_crown)</option>
+                  <option value="gift_rocket">Ракета Дропа (gift_rocket)</option>
+                  <option value="gift_gem">Кристалл (gift_gem)</option>
+                </select>
+                <button id="btn-admin-grant" class="btn-primary" type="button">Выдать подарок</button>
+                <div class="inline-form">
+                  <input id="grant-tag-val" type="text" placeholder="Тег (например VIP)" />
+                  <button id="btn-admin-tag" class="btn-ghost" type="button">Выдать тег</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="admin-log" class="cli-screen compact-log"></div>
         </section>
       </main>
     </div>
