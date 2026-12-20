@@ -53,7 +53,16 @@ async def _init_conn(conn: asyncpg.Connection) -> None:
 async def create_pool() -> asyncpg.Pool:
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL is not set")
-    ssl_mode = "require" if ("sslmode=require" in DATABASE_URL or "render.com" in DATABASE_URL or "neon.tech" in DATABASE_URL or "supabase" in DATABASE_URL) else None
+    ssl_mode = (
+        "require"
+        if (
+            "sslmode=require" in DATABASE_URL
+            or "render.com" in DATABASE_URL
+            or "neon.tech" in DATABASE_URL
+            or "supabase" in DATABASE_URL
+        )
+        else None
+    )
     return await asyncpg.create_pool(
         dsn=DATABASE_URL,
         min_size=1,
@@ -225,7 +234,7 @@ async def equip_tag(pool: asyncpg.Pool, tg_id: int, tag: str) -> tuple[bool, str
     return True, f"Активирован тег [{clean}]"
 
 
-async def grant_tag(pool: asyncpg.Pool, actor_id: int, target_id: int, tag: str, equip: bool = True) -> dict:
+async def grant_tag(pool: asyncpg.Pool, actor_id: int, target_id: int, tag: str, equip: bool = False) -> dict:
     clean = (tag or "").strip().upper()[:16]
     now = int(time.time())
     user = await ensure_user(pool, target_id)
@@ -238,10 +247,11 @@ async def grant_tag(pool: asyncpg.Pool, actor_id: int, target_id: int, tag: str,
             "UPDATE users SET tags = $2::jsonb, active_tag = $3, updated_at = $4 WHERE tg_id = $1",
             target_id, json.dumps(tags), active, now,
         )
-        await conn.execute(
-            "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, 'grant_tag', $3, $4)",
-            actor_id, target_id, clean, now,
-        )
+        if actor_id:
+            await conn.execute(
+                "INSERT INTO mod_logs (actor_tg_id, target_tg_id, action, detail, created_at) VALUES ($1, $2, 'grant_tag', $3, $4)",
+                actor_id, target_id, clean, now,
+            )
     return {"target_tg_id": target_id, "tags": tags, "active_tag": active}
 
 
@@ -378,6 +388,64 @@ async def get_user_summary(pool: asyncpg.Pool, tg_id: int, days: int = 30) -> di
         },
         "next_milestone": next_milestone,
         "daily_series": daily_series,
+    }
+
+
+async def get_leaderboards(pool: asyncpg.Pool, limit: int = 10) -> dict:
+    limit = max(1, min(25, int(limit or 10)))
+    async with pool.acquire() as conn:
+        xp_rows = await conn.fetch(
+            "SELECT tg_id, username, xp, active_tag FROM users ORDER BY xp DESC, tg_id ASC LIMIT $1",
+            limit,
+        )
+        msg_rows = await conn.fetch(
+            """
+            SELECT m.sender_tg_id AS tg_id,
+                   COALESCE(NULLIF(u.username, ''), MAX(m.sender_name)) AS label,
+                   COUNT(*)::int AS messages_count,
+                   COALESCE(u.active_tag, '') AS active_tag
+            FROM global_messages m
+            LEFT JOIN users u ON u.tg_id = m.sender_tg_id
+            WHERE m.sender_tg_id > 0
+            GROUP BY m.sender_tg_id, u.username, u.active_tag
+            ORDER BY messages_count DESC, m.sender_tg_id ASC
+            LIMIT $1
+            """,
+            limit,
+        )
+        ban_rows = await conn.fetch(
+            """
+            SELECT actor_tg_id AS tg_id,
+                   COUNT(*)::int AS bans_count
+            FROM mod_logs
+            WHERE action = 'ban'
+            GROUP BY actor_tg_id
+            ORDER BY bans_count DESC, actor_tg_id ASC
+            LIMIT $1
+            """,
+            limit,
+        )
+
+    xp_top = [dict(r) for r in xp_rows]
+    msg_top = [dict(r) for r in msg_rows]
+    ban_top = [dict(r) for r in ban_rows]
+
+    if xp_top and int(xp_top[0]["xp"] or 0) > 0:
+        await grant_tag(pool, 0, int(xp_top[0]["tg_id"]), "CHAMPION", equip=False)
+    if msg_top and int(msg_top[0]["messages_count"] or 0) > 0:
+        await grant_tag(pool, 0, int(msg_top[0]["tg_id"]), "БОЛТЛИВЫЙ", equip=False)
+    if ban_top and int(ban_top[0]["bans_count"] or 0) > 0:
+        await grant_tag(pool, 0, int(ban_top[0]["tg_id"]), "LEGEND", equip=False)
+
+    return {
+        "xp": xp_top,
+        "messages": msg_top,
+        "bans": ban_top,
+        "crown_tags": {
+            "xp": "CHAMPION",
+            "messages": "БОЛТЛИВЫЙ",
+            "bans": "LEGEND",
+        },
     }
 
 
